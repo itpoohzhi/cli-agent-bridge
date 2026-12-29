@@ -4,6 +4,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
+from pathlib import Path
 from typing import Final, Literal
 
 from core.launch_isolation_boundary import (
@@ -15,6 +16,7 @@ from core.launch_isolation_boundary import (
     evaluate_launch_isolation,
     verify_argv,
 )
+from core.seatbelt_cwd_guard import maybe_wrap_seatbelt_argv
 
 __all__ = [
     "AgyLaunchSpec",
@@ -66,6 +68,13 @@ def should_apply_emulate_isolation(options: Mapping[str, object]) -> bool:
 def _option_str(options: Mapping[str, object], *keys: str) -> str:
     values = (options.get(k) for k in keys)
     return next((s for v in values if v is not None and (s := str(v).strip())), "")
+
+
+def _option_cwd(options: Mapping[str, object]) -> str | Path | None:
+    raw = options.get("cwd")
+    if raw is None or isinstance(raw, (str, Path)):
+        return raw
+    return str(raw)
 
 
 def _ensure_pair(argv: list[str], flag: str, value: str) -> None:
@@ -168,6 +177,31 @@ def _apply_isolation(argv: list[str], options: Mapping[str, object]) -> str:
     return decision.isolation_tag or "off"
 
 
+def _apply_seatbelt(
+    argv: list[str],
+    options: Mapping[str, object],
+    *,
+    has_attachments: bool,
+    isolation_mode: str,
+) -> str:
+    if not bool(options.get("seatbelt_deny_cwd_write_enabled")):
+        return isolation_mode
+    wrapped_argv, wrapped = maybe_wrap_seatbelt_argv(
+        argv,
+        cwd=_option_cwd(options),
+        enabled=True,
+        emulate_tools=bool(options.get("emulate_tools")),
+        has_attachments=has_attachments,
+        zero_canon=bool(options.get("zero_canon")),
+    )
+    if not wrapped:
+        return isolation_mode
+    argv[:] = wrapped_argv
+    if isolation_mode == "off":
+        return "seatbelt_ro_cwd"
+    return f"{isolation_mode}+seatbelt_ro_cwd"
+
+
 def verify_cold_launch_argv(
     argv: Sequence[str],
     *,
@@ -204,6 +238,9 @@ def build_agy_argv_spec(
 
     has_attachments = bool(options.get("has_attachments"))
     isolation_mode = _apply_isolation(argv, options)
+    isolation_mode = _apply_seatbelt(
+        argv, options, has_attachments=has_attachments, isolation_mode=isolation_mode
+    )
 
     canonical_json = json.dumps(
         {"argv": argv, "isolation_mode": isolation_mode, "has_attachments": has_attachments},

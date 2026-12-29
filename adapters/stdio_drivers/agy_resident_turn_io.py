@@ -9,6 +9,10 @@ from typing import Literal, Protocol
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from adapters.stdio_drivers.agy_frame_policy import measure_user_frame
 from adapters.stdio_drivers.agy_stream_transport import NdjsonLineBuffer, WorkerTransport
+from core.agy_extended_frame_policy import (
+    effective_agy_frame_ceiling,
+    load_extended_frame_clamp_enabled,
+)
 from core.agy_resident_home import PoolPolicy
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
 from core.resident_identity import ResidentRequestError
@@ -25,6 +29,26 @@ class ResidentTurnTimer(Protocol):
     def mark(self, event: Literal["stdin_written", "first_stdout"], /) -> object: ...
 
 
+def _frame_limits(policy: PoolPolicy) -> tuple[bool, int, int]:
+    """Возвращает состояние флага, лимит кадра и допустимый потолок."""
+    clamp = policy.frame_clamp_bytes
+    if not load_extended_frame_clamp_enabled():
+        return False, min(clamp, HARD_FRAME_CLAMP_BYTES), HARD_FRAME_CLAMP_BYTES
+    ceiling = effective_agy_frame_ceiling(extended_enabled=True)
+    return True, ceiling if clamp == HARD_FRAME_CLAMP_BYTES else min(clamp, ceiling), ceiling
+
+
+def _admit_frame(frame: bytes, limit: int, ceiling: int) -> tuple[bytes, int | None, str]:
+    """Проводит готовый кадр через контроль допуска без разбиения."""
+    size = len(frame)
+    result = admit_resident_frame(frame, threshold_bytes=limit, max_ceiling=ceiling, enabled=True)
+    if result.handoff_count or size > limit:
+        return b"", size, "frame_oversize"
+    if result.chunking_enabled or result.frame_bytes != frame:
+        return b"", None, "encode_error"
+    return result.frame_bytes, size, "ok"
+
+
 def encode_measured_frame(
     prompt: str,
     driver: AgyStreamJsonDriver,
@@ -34,9 +58,17 @@ def encode_measured_frame(
     admission_enabled: bool = False,
 ) -> tuple[bytes, int | None, str]:
     """Кодирует один кадр, сохраняя исходный размер при превышении лимита."""
-    limit = min(policy.frame_clamp_bytes, HARD_FRAME_CLAMP_BYTES)
+    is_extended, limit, ceiling = _frame_limits(policy)
     try:
-        frame = driver.encode_turn(prompt)
+        if is_extended and type(driver) is AgyStreamJsonDriver:
+            measured = measure_user_frame(
+                prompt, None, internal_ctx_keys, threshold_bytes=limit, max_ceiling=ceiling,
+            )
+            if measured.frame_bytes is None:
+                return b"", measured.encoded_frame_bytes, "frame_oversize"
+            frame = measured.frame_bytes
+        else:
+            frame = driver.encode_turn(prompt)
     except ResidentRequestError as exc:
         if exc.http_status != 413:
             return b"", None, "encode_error"
@@ -44,20 +76,15 @@ def encode_measured_frame(
             if match := _REPORTED_SIZE_RE.search(str(exc)):
                 return b"", int(match[1]), "frame_oversize"
         size = measure_user_frame(
-            prompt, None, internal_ctx_keys, threshold_bytes=limit,
+            prompt, None, internal_ctx_keys, threshold_bytes=limit, max_ceiling=ceiling,
         ).encoded_frame_bytes
         return b"", size, "frame_oversize"
     except (TypeError, ValueError):
         return b"", None, "encode_error"
 
-    size = len(frame)
     if admission_enabled:
-        admission = admit_resident_frame(frame, threshold_bytes=limit, enabled=True)
-        if admission.handoff_count or size > limit:
-            return b"", size, "frame_oversize"
-        if admission.chunking_enabled or admission.frame_bytes != frame:
-            return b"", None, "encode_error"
-        frame = admission.frame_bytes
+        return _admit_frame(frame, limit, ceiling)
+    size = len(frame)
     return (frame, size, "ok") if size <= limit else (b"", size, "frame_oversize")
 
 

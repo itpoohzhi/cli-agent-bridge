@@ -205,15 +205,15 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
                 log_frame_decision(retry, "fallback", policy, turn.turn_policy, _LOG)
             return slot, "retire_respawn", replace(cold, reason=retry.reason, delta_len=retry.delta_len), None, None
         return slot, "hit_cold", cold, None, plan
-    def _release(self, slot: _Slot, epoch: int, fingerprint: str, checkpoint: PromptCheckpoint | None) -> tuple[bool, bool]:
+    def _release(self, slot: _Slot, epoch: int, fingerprint: str, checkpoint: PromptCheckpoint | None) -> tuple[bool, bool, str]:
         with self._lock:
             if not self._owns_slot(slot, epoch):
-                return False, False
+                return False, False, "not_owned"
             if self._enabled and not self._draining and checkpoint is not None:
                 slot.last_fingerprint, slot.last_checkpoint, slot.turns, slot.last_used_at = fingerprint, checkpoint, slot.turns + 1, self._deps.clock()
                 slot.state, _ = transition_slot(slot.state, SlotEvent.TURN_DONE, epoch, epoch)
-                return True, False
-            return True, self._claim_teardown(slot)
+                return True, False, ""
+            return True, self._claim_teardown(slot), "draining" if self._draining else ("disabled" if not self._enabled else "no_checkpoint")
     def _sqlite_enabled(self) -> bool:
         policy = self._policy_eval()
         return bool(getattr(policy, "enabled", getattr(policy, "allowed", policy is True)))
@@ -259,13 +259,13 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
                 return _replace(stream.fail(err, error_kind=kind), state="live_invalidated") if stream is not None else TurnResult(state="live_invalidated", rc=1, err=err, error_kind=kind)
             log_pool_retire("exception", "execute")
             return stream.fail(str(exc) or type(exc).__name__) if stream is not None else TurnResult(state="error", rc=1, err=str(exc) or type(exc).__name__)
-        owned, should_retire = self._release(slot, epoch, fingerprint, checkpoint)
+        owned, should_retire, retire_cause = self._release(slot, epoch, fingerprint, checkpoint)
         if not owned:
             return stream.fail("aborted_or_evicted")
         if should_retire:
             log_pool_retire("release_retire", "release")
             self._finish_teardown(slot)
-            rc_chain = classify_release_retire_reason(has_checkpoint=checkpoint is not None, text=result.text, reasoning=result.reasoning, tool_calls_count=len(result.tool_calls or ()))
+            rc_chain = classify_release_retire_reason(has_checkpoint=checkpoint is not None, text=result.text, reasoning=result.reasoning, tool_calls_count=len(result.tool_calls or ()), fallback_reason=retire_cause)
             _LOG.info("resident_retire_reason primary=%s secondary=%s", rc_chain.primary, list(rc_chain.secondary))
         return result
     def execute_if_eligible(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult | None:

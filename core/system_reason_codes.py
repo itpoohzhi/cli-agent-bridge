@@ -141,6 +141,7 @@ _MISC_SYSTEM_CODES: Final[frozenset[str]] = frozenset(
         "resident_turn_timing",
         "turn_phase_span_start",
         "turn_phase_span_finish",
+        "effective_json_repair_enabled",
     )
 )
 
