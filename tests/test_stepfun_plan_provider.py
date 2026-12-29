@@ -91,8 +91,13 @@ def test_manifest() -> None:
         model = models[name]
         assert model["context_window"] == context_window
         assert model["max_tokens"] == max_tokens
-        assert "off" in model["efforts"]
-        assert "none" not in model["efforts"]
+        if name == "step-5":
+            assert model["efforts"] == ["low", "medium", "high", "xhigh", "max"]
+            assert "off" not in model["efforts"]
+            assert "none" not in model["efforts"]
+        else:
+            assert "off" in model["efforts"]
+            assert "none" not in model["efforts"]
 
 
 def test_fleet_models_and_routes(fleet: dict[str, Any]) -> None:
@@ -110,8 +115,9 @@ def test_fleet_models_and_routes(fleet: dict[str, Any]) -> None:
         PROVIDER: (100, 10),
         "opencode-go-step": (0, 25),
     }
-    for level in ("off", "low", "medium", "high", "max"):
+    for level in ("low", "medium", "high", "xhigh", "max"):
         assert fleet["aliases"][f"step-5-{level}"]["backend"] == PROVIDER
+    assert "step-5-off" not in fleet["aliases"]
 
 
 def _public_config(fleet: dict[str, Any]) -> dict[str, Any]:

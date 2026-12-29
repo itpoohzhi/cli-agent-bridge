@@ -55,12 +55,13 @@ def test_manifest_contract(manifest: dict[str, Any]) -> None:
         "adaptive_whitelist": ["reasoning_effort"], "strip_always": ["thinking"],
     }
     model = manifest["models_overrides"]["step-5"]
-    assert model["efforts"] == ["off", "low", "medium", "high", "max"]
+    assert model["efforts"] == ["low", "medium", "high", "xhigh", "max"]
+    assert "off" not in model["efforts"]
     assert "none" not in model["efforts"]
     assert model["default_effort"] == "high"
     assert (model["context_window"], model["max_tokens"]) == (1000000, 65536)
     raw = (ROOT / "providers.d" / f"{PROVIDER}.yaml").read_text()
-    assert "efforts: ['off'," in raw and "'off':" in raw
+    assert "'off':" in raw and "xhigh" in raw
     assert manifest["limits"] == {"max_concurrent": 20, "quota_group": "opencode-go", "timeout_s": 600}
     assert manifest["routing"] == {"weight": 0}
     assert manifest["failover"]["pool"] == "opencode-go"
