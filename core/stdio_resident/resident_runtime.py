@@ -16,6 +16,7 @@ from core.exec_profile_host import ExecProfileService
 from core.exec_profile_sessions import ExecTurnLease
 from core.exec_profile_types import ExecPlan
 from core.p12_hub_cancel_seam import bind_resident_slot_pgid
+from core.request_retry_resident import EmptyResultDiagAccumulator, check_empty_terminal
 from core.resident_canonical import _fail_if
 from core.resident_history import ResidentHistoryTracker, build_assistant_transcript_item, plan_history_transition
 from core.resident_identity import (
@@ -201,11 +202,12 @@ class ResidentBridgeRuntime:
         parts: list[str] = []
         tool_calls: list[dict[str, object]] = []
         lease = (state.options.extra_turn_context or {}).get("_exec_lease")
-        byte_count, has_semantics = 0, False
+        byte_count, has_semantics, diag = 0, False, EmptyResultDiagAccumulator(model=str(getattr(state.envelope, "model", "") or ""))
         last_ka_ref = [time.monotonic()]
         try:
             for decoded in self._driver_chunks(state, last_ka_ref):
                 has_semantics |= bool(decoded.text or decoded.tool_calls)
+                diag.observe(decoded)
                 state.dispatched = any((state.dispatched, bool(getattr(decoded, "dispatched", False))))
                 if isinstance(lease, ExecTurnLease) and (lease.cancelled or lease.revoked):
                     raise ResidentCancelledError("exec_lease_revoked")
@@ -217,8 +219,7 @@ class ResidentBridgeRuntime:
                 _fail_if(bool(state.options.cancel_event and state.options.cancel_event.is_set()), ResidentCancelledError("resident turn cancelled"))
                 last_ka_ref[0] = self._tick_keepalive(state.options.keepalive, last_ka_ref[0])
                 if all((decoded.is_terminal, not decoded.error)):
-                    from core.request_retry_resident import check_empty_terminal
-                    check_empty_terminal(state.options.extra_turn_context, has_semantics)
+                    check_empty_terminal(state.options.extra_turn_context, has_semantics, diag=diag.snapshot())
                     self._commit_terminal(state, "".join(parts), tool_calls or None)
                 yield decoded
         except BaseException as exc:

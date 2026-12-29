@@ -15,6 +15,8 @@ from core.exec_profile_resident import sanitize_exec_spawn_env
 from core.resident_canonical import _fail_if
 from core.stdio_resident.claude_rewriter_proxy import SettingsMode
 from core.stdio_resident.claude_thinking_rewriter import maybe_wire_thinking_off_rewriter, should_use_thinking_off_rewriter
+from core.stdio_resident.codex_commentary_continue import stream_with_commentary_continuation
+from core.stdio_resident.codex_commentary_policy import read_commentary_mode
 from core.stdio_resident.disconnect_guard import check_cancel_event
 from core.stdio_resident.mcp_capture_server import McpLoopbackServer, TurnMcpSessionSpec, TurnWireSessionScope
 from core.stdio_resident.mcp_tool_capture import McpToolCaptureSession
@@ -310,9 +312,12 @@ def stream_driver_turn(driver: Any, handle: Any, envelope: Any, ctx: dict[str, A
         dl_or_idle: float | _TurnDeadlines = ctx["deadlines"] if isinstance(ctx.get("deadlines"), _TurnDeadlines) else timeouts[1]
         keepalive = cast(Callable[[], bool], raw_ka) if callable(raw_ka := ctx.get("keepalive")) else None
         last_ka_ref = cast(list[float], raw_ref) if isinstance(raw_ref := ctx.get("last_ka_ref"), list) else None
-        _send_turn_input(driver, handle, str(ctx["prompt"]), turn_ctx, timeouts[0])
+        prompt_text = str(ctx["prompt"])
+        _send_turn_input(driver, handle, prompt_text, turn_ctx, timeouts[0])
         on_dispatched()
-        stream = _stream_with_mcp(driver, handle, turn_ctx, (dl_or_idle, PollSliceOptions(keepalive=keepalive, last_ka_ref=last_ka_ref)), srv) if srv is not None else _stream_plain(driver, handle, turn_ctx, dl_or_idle, keepalive=keepalive, last_ka_ref=last_ka_ref)
+        def _open_stream(tctx: dict[str, Any]) -> Iterator[DecodedChunk]:
+            return _stream_with_mcp(driver, handle, tctx, (dl_or_idle, PollSliceOptions(keepalive=keepalive, last_ka_ref=last_ka_ref)), srv) if srv is not None else _stream_plain(driver, handle, tctx, dl_or_idle, keepalive=keepalive, last_ka_ref=last_ka_ref)
+        stream = stream_with_commentary_continuation(driver, handle, prompt_text, turn_ctx, _open_stream, on_dispatched, write_turn_input) if (read_commentary_mode() == "enforce" and callable(getattr(driver, "encode_turn", None))) else _open_stream(turn_ctx)
         yield from _reconciled_chunks(reconciler, stream)
 def cancel_driver_turn(driver: Any, handle: Any, turn_context: Mapping[str, object] | None) -> None:
     _write_cancel_payload(driver, handle, turn_context if turn_context else {})

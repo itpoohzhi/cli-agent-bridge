@@ -73,6 +73,7 @@ class ProtocolState:
     saw_content_delta: bool = False
     strict_epoch: bool = True
     track_commentary: bool = False
+    developer_instructions_enforce: bool = False
 
 TransitionResult: TypeAlias = tuple[ProtocolState, tuple[ProtocolEffect, ...]]
 _Handler: TypeAlias = Callable[[ProtocolState, JsonMap], TransitionResult]
@@ -144,20 +145,17 @@ def _start_thread(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     raw_tier = p.get("service_tier") if p.get("service_tier") is not None else p.get("serviceTier")
     service_tier = cst.validate_wire_service_tier(raw_tier, allow_default=False, flag_state=event.flag_state)
     params: dict[str, object] = {"ephemeral": bool(p.get("ephemeral", True))}
-    if model is not None:
-        params["model"] = model
-    if cwd is not None:
-        params["cwd"] = cwd
-    if service_tier is not None:
-        params["serviceTier"] = service_tier
+    params.update({k: v for k, v in (("model", model), ("cwd", cwd), ("serviceTier", service_tier)) if v is not None})
     allow_inst = zc or (st and not codex_wire.is_server_exec_plan(p.get("exec_plan")))
     if allow_inst and (base_inst := _str(p.get("base_instructions"))) is not None:
         params["baseInstructions"] = base_inst
-    if allow_inst and (dev_inst := _str(p.get("developer_instructions"))) is not None:
+    dev_inst = _str(p.get("developer_instructions")) if allow_inst else None
+    if dev_inst is not None:
         params["developerInstructions"] = dev_inst
+    dev_enforce = bool(allow_inst and dev_inst is not None and ccp.COMMENTARY_NO_STOP_DIRECTIVE in dev_inst)
     if zc or st:
         params["sandbox"], params["approvalPolicy"] = "read-only", "never"
-    nxt = ProtocolState(phase=ProtocolPhase.THREAD_STARTING, epoch=s.epoch + 1, next_request_id=rid + 1, pending_request_id=rid, zero_canon=zc, suppress_tools=st, requested_model=model, requested_service_tier=service_tier, user_agent=s.user_agent, pending_utf8=s.pending_utf8)
+    nxt = ProtocolState(phase=ProtocolPhase.THREAD_STARTING, epoch=s.epoch + 1, next_request_id=rid + 1, pending_request_id=rid, zero_canon=zc, suppress_tools=st, requested_model=model, requested_service_tier=service_tier, user_agent=s.user_agent, pending_utf8=s.pending_utf8, developer_instructions_enforce=dev_enforce)
     return nxt, (_rpc("thread/start", params, rid),)
 
 

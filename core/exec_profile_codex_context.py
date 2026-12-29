@@ -13,7 +13,7 @@ from typing import Any, cast
 from core.codex_zero_canon_slim import enrich_zero_canon_thread_params
 from core.exec_profile_codex_wire import is_server_exec_plan
 from core.exec_profile_types import ExecPlan
-from core.stdio_resident.codex_commentary_policy import select_commentary_tracker
+from core.stdio_resident.codex_commentary_policy import read_commentary_mode, select_commentary_tracker
 from core.stdio_resident.codex_fast_flag_store import read_live_fast_flag
 from core.stdio_resident.codex_protocol_fsm import EffectKind, EventKind, ProtocolEvent, ProtocolPhase, ProtocolState
 from core.stdio_resident.codex_reasoning_summary import enrich_reasoning_summary_params
@@ -125,7 +125,12 @@ def prepare_codex_v2_turn(
         # Новый thread/start не отменяет запреты из стартового argv процесса.
         if suppressed and not desired_suppress:
             return False
-        if suppressed == desired_suppress and not ctx.get("new_thread"):
+        desired_enforce = bool(desired_suppress and read_commentary_mode() == "enforce")
+        prompt_drifted = bool(
+            suppressed and desired_suppress
+            and getattr(state, "developer_instructions_enforce", False) != desired_enforce
+        )
+        if suppressed == desired_suppress and not ctx.get("new_thread") and not prompt_drifted:
             return True
     try:
         effects = driver._apply(_thread_event(ctx, zc))
@@ -170,7 +175,9 @@ def encode_codex_v2_turn(driver: Any, prompt: str, turn_context: Mapping[str, An
     previous = getattr(driver._state, "suppress_tools", None)
     if previous is not None or zc or is_server_exec_plan(plan) or "suppress_builtin_tools" in ctx:
         params["suppress_tools"] = _desired_suppress_tools(ctx, zc, fallback=bool(previous))
-    tracker = select_commentary_tracker(slot.commentary_tracker)
+    tracker = select_commentary_tracker(
+        slot.commentary_tracker, is_continuation=bool(ctx.get("_commentary_continuation"))
+    )
     effects = driver._apply(ProtocolEvent(
         EventKind.START_TURN, params, flag_state=flag_state, track_commentary=tracker is not None,
     ))

@@ -21,16 +21,21 @@ def _decode(driver: CodexAppServerV2Driver, method: str, **params: object) -> De
     return driver.decode_line(json.dumps(frame, ensure_ascii=False) + "\n")
 
 
-def _driver(*, suppress_tools: bool = True) -> CodexAppServerV2Driver:
+def _driver(
+    *, suppress_tools: bool = True, enforce_instructions: bool = False
+) -> CodexAppServerV2Driver:
     driver = CodexAppServerV2Driver()
     driver._state = fsm.ProtocolState(
         phase=fsm.ProtocolPhase.THREAD_READY, thread_id=_THREAD, suppress_tools=suppress_tools,
+        developer_instructions_enforce=enforce_instructions,
     )
     return driver
 
 
-def _start(driver: CodexAppServerV2Driver, turn: str) -> None:
-    driver.encode_turn("Проверь файлы.")
+def _start(
+    driver: CodexAppServerV2Driver, turn: str, ctx: dict[str, object] | None = None
+) -> None:
+    driver.encode_turn("Проверь файлы.", ctx)
     _decode(driver, "turn/started", turn={"id": turn})
 
 
@@ -99,7 +104,7 @@ def test_decode_line_classifies_completed_turn(
 
 def test_continuation_cap_and_reset_on_new_request(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(COMMENTARY_POLICY_ENV, "enforce")
-    driver = _driver()
+    driver = _driver(enforce_instructions=True)
     _start(driver, "turn-1")
     _message(driver, "turn-1", "commentary", _TEXT)
     first = _complete(driver, "turn-1")
@@ -109,7 +114,7 @@ def test_continuation_cap_and_reset_on_new_request(monkeypatch: pytest.MonkeyPat
     }
     assert _decode(driver, "turn/completed", turn={"id": "turn-1", "status": "completed"}) is None
 
-    _start(driver, "turn-2")
+    _start(driver, "turn-2", {"_commentary_continuation": True})
     _message(driver, "turn-2", "commentary", _TEXT)
     second = _complete(driver, "turn-2")
     assert _decision(second) == {
