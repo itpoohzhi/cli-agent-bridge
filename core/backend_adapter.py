@@ -261,7 +261,7 @@ BACKEND_KEYS = frozenset({
         "options", "api_key_ref", "headers_from_json", "per_request_headers", "default_body_extra",
         "failover_statuses", "failover_error_types", "failover_message_markers", "failover_pool",
         "failover_pool_label", "quota_failover_opt_in", "params", "trusted_tool_sanitizer", "quota_group",
-        "supports_staged_documents",
+        "supports_staged_documents", "bridge_only",
 })
 # Необязательные upstream-параметры видов с base_url.
 UPSTREAM_PARAM_KEYS = frozenset({
@@ -445,7 +445,7 @@ def backend_entry_error(
                 return f"backend_{key}_invalid"
     for flag, default in (
         ("enabled", True), ("required", False), ("trusted_tool_sanitizer", False),
-        ("supports_staged_documents", False),
+        ("supports_staged_documents", False), ("bridge_only", False),
     ):
         if not isinstance(entry.get(flag, default), bool):
             return "backend_invalid"

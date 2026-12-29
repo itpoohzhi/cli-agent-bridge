@@ -330,6 +330,7 @@ class ProviderManifest:
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     failover: FailoverConfig = field(default_factory=FailoverConfig)
     supports_staged_documents: bool = False
+    bridge_only: bool = False
 
     @property
     def max_concurrent(self) -> int:
@@ -1031,6 +1032,7 @@ def _manifest_record(
         trust_profile=_parse_trust_profile(doc.get("trust_profile", ""), err),
         trusted_tool_sanitizer=_parse_capability(doc.get("trusted_tool_sanitizer", False), err),
         supports_staged_documents=_parse_capability(doc.get("supports_staged_documents", False), err),
+        bridge_only=_parse_capability(doc.get("bridge_only", False), err),
         provider_id=header.provider_id,
         kind=header.kind,
         owned_by=header.owned_by,

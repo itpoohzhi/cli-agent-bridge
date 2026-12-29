@@ -16,6 +16,7 @@
     "trust_profile": {"type": "string", "enum": ["local", "external"]},
     "trusted_tool_sanitizer": {"type": "boolean", "default": false},
     "supports_staged_documents": {"type": "boolean", "default": false},
+    "bridge_only": {"type": "boolean", "default": false},
     "priority": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 100},
     "routing": {
       "type": "object",

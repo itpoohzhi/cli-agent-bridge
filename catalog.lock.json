@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-28T12:21:48+0300",
+  "compiled_at": "2026-12-29T07:08:06+0300",
   "compiler_version": 1,
-  "fleet_sha256": "c89f26dcc1096251ea99ec55eceb8c448b6723e165edf7cf7635a4cfd29d154c",
+  "fleet_sha256": "330a1d4f1abe59164d1137256bcd1223c4cc855ffaaa2ceaa41ad491062b000d",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -35,12 +35,12 @@
       "opencode-resident.yaml": "d9cefab2c89e7057720757a7a7af25325e77d53a91220b16ee93eb65692ec539",
       "opencode-zen-muse.yaml": "52531c95fddaca92bebcba28558365315504c76f4a016b78f9a7e8153f9fa4ff",
       "opencode-zen.yaml": "ca24adce371b253dff993156736ff2c1b00d5a473fcfb82d2dcf4af9e195cbfd",
-      "opendesign.yaml": "6d3b3aa8eb9499041f551fa9db819d47a6c026767709402b55450d03ac8ccbd2",
-      "openkodo.yaml": "f76fea94bb8913cd397cfe3d0a59a1cf4d28d7f3e5a445def6e9099fc41be897",
+      "opendesign.yaml": "98a7d39719a1c58d57eea9295ce565ad0e305100a8cbe9799a5631363bc0367f",
+      "openkodo.yaml": "a1bdba838fb625413c06dade1d1f2fb8c8b4824f1c3bbc854d0e18dd7230441b",
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "b3abd6149bb92b4d5dc1ebb1a5af9e10c2fcd56c1df84316ac674cd88e725907"
+    "manifests_sha256": "b02fd5ce4a2e385f09d18631edfd742e2fdf0bc28dbe66e7e4d60e2ab183f2fe"
   },
   "models": {
     "beam-free": {

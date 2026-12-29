@@ -1041,6 +1041,7 @@
       "enabled": true,
       "owned_by": "opendesign",
       "max_concurrent": 4,
+      "bridge_only": true,
       "base_url": "http://127.0.0.1:10830/opendesign/v1",
       "failover_statuses": [
         401,
@@ -1551,6 +1552,7 @@
       "enabled": true,
       "owned_by": "openkodo",
       "max_concurrent": 8,
+      "bridge_only": true,
       "base_url": "http://127.0.0.1:10830/openkodo/v1",
       "failover_statuses": [
         401,

@@ -202,6 +202,31 @@ def test_staged_documents_capability_is_explicit_and_boolean() -> None:
     assert validate_manifest(invalid, ADAPTER_KINDS, filename="alpha.yaml").manifest is None
 
 
+def test_bridge_only_emitted_only_when_true() -> None:
+    backends = compile_docs(
+        manifest_doc("alpha", bridge_only=True),
+        manifest_doc("beta", bridge_only=False),
+        manifest_doc("gamma"),
+    ).fleet["backends"]
+    assert backends["alpha"]["bridge_only"] is True
+    assert "bridge_only" not in backends["beta"]
+    assert "bridge_only" not in backends["gamma"]
+
+
+@pytest.mark.parametrize("value", ["yes", 1])
+def test_bridge_only_rejects_non_boolean(value: object) -> None:
+    doc = manifest_doc(bridge_only=value)
+    result = validate_manifest(doc, ADAPTER_KINDS, filename="alpha.yaml")
+    assert result.manifest is None
+    assert "provider_manifest_invalid" in result.errors
+
+
+def test_openkodo_and_opendesign_are_bridge_only() -> None:
+    backends = compile_from_disk(kinds=ADAPTER_KINDS, now=NOW).fleet["backends"]
+    for provider_id in ("openkodo", "opendesign"):
+        assert backends[provider_id]["bridge_only"] is True
+
+
 def test_compile_is_byte_deterministic() -> None:
     first = compile_from_disk(kinds=ADAPTER_KINDS, now=NOW)
     second = compile_from_disk(kinds=ADAPTER_KINDS, now=NOW)
@@ -210,7 +235,8 @@ def test_compile_is_byte_deterministic() -> None:
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
     # К прежнему бюджету добавились три поля image_limits, одна возможность бэкенда и 6 строк форматов (hydrogen/terra).
-    assert len(standard.splitlines()) <= 3832 + 3 + 1 + 6
+    # Ещё две строки bridge_only для openkodo и opendesign.
+    assert len(standard.splitlines()) <= 3832 + 3 + 1 + 6 + 2
     assert len(render_fleet_json(first.sidecar).splitlines()) <= 1805  # После model-aware sizing fields.
 
 

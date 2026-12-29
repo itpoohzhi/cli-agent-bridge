@@ -6,6 +6,7 @@ manifest_version: 1
 provider_id: opendesign
 kind: passthrough
 enabled: true
+bridge_only: true
 required: false
 priority: 10
 routing: {weight: 100}
