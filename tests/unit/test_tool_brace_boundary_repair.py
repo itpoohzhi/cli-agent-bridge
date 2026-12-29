@@ -117,7 +117,7 @@ def test_reconstruction_still_rejects_undeclared_fractured_call() -> None:
 @pytest.mark.parametrize(
     "raw",
     [
-        '{"arguments":{"path":"a","path":"b"},"name":"read"}'[:-1],
+        '{"arguments":{"path":"a","path":"b","name":"read"}',
         '{"arguments":{"path":NaN,"name":"read"}',
         '{"arguments":{"name":"other","path":"a"},"name":"read"}',
         '{"arguments":{"path":"a","id":"inner"} "id":"outer","name":"read"}',
@@ -175,3 +175,44 @@ def test_boundary_repair_is_chunk_invariant(
     canonical = _normalize(json.dumps(dict(expected)), json_repair_enabled=True)
     assert canonical
     assert _normalize(raw, json_repair_enabled=True, chunk_size=chunk_size) == canonical
+
+
+def test_boundary_candidate_budget_prevents_repeated_parses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core import tool_brace_boundary_repair as mod
+
+    calls = 0
+
+    def spy(*_args: object, **_kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("parse_object_with_allowed_tail must not be called")
+
+    monkeypatch.setattr(mod, "parse_object_with_allowed_tail", spy)
+    extra = ',"id":"x"' * (mod.MAX_BOUNDARY_CANDIDATES + 2)
+    raw = '{"arguments":{"a":"1"' + extra + ',"name":"read"}'
+    assert repair_arguments_boundary(raw) is None
+    assert calls == 0
+
+
+def test_fractured_call_with_arguments_param_still_reconstructs() -> None:
+    schemas = {
+        "wrapper": {
+            "type": "object",
+            "properties": {
+                "arguments": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                    "additionalProperties": False,
+                }
+            },
+            "required": ["arguments"],
+            "additionalProperties": False,
+        }
+    }
+    raw = '{"arguments":{"path":"a.py"}},"name":"wrapper"}'
+    result = reconstruct_tool_call(raw, schemas, enabled=True, json_repair_enabled=True)
+    assert result.outcome == "accept"
+    assert result.call == {"name": "wrapper", "arguments": {"arguments": {"path": "a.py"}}}

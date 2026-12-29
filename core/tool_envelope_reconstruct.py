@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import re
-
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Literal, cast
 
 from core import tool_call_envelope as envelope
+from core.tool_brace_boundary_repair import is_early_arguments_close_shape
 from core.tool_schema_subset import normalize_tool_schemas, validate_schema_subset
 
 
@@ -133,7 +132,7 @@ def reconstruct_tool_call(
     if verdict.reason in ("trailing_after_json", "other_syntax") and _has_structural_tag(raw):
         return ReconstructionResult("reject", reason="wrong_close_tag")
     if verdict.reason == "trailing_after_json":
-        if re.match(r'^\{\s*"arguments"\s*:\s*\{', raw.lstrip(" \t\r\n")):
+        if is_early_arguments_close_shape(raw):
             return ReconstructionResult("not_applicable")
         return _wrap_arguments(raw, schemas)
     if verdict.reason in {
