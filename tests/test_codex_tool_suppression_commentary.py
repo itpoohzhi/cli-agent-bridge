@@ -17,8 +17,8 @@ from core.stdio_resident.codex_tool_suppression import (
 )
 
 
-@pytest.mark.parametrize("raw", [None, "OFF", "invalid"])
-def test_off_preserves_suppression_prompt_bytes(
+@pytest.mark.parametrize("raw", [None, "OFF", "invalid", "shadow"])
+def test_off_and_shadow_preserve_suppression_prompt_bytes(
     monkeypatch: pytest.MonkeyPatch, raw: str | None
 ) -> None:
     if raw is None:
@@ -36,10 +36,10 @@ def test_off_preserves_suppression_prompt_bytes(
     ] == (SUPPRESSION_DEVELOPER_INSTRUCTIONS)
 
 
-@pytest.mark.parametrize("mode", ["shadow", "enforce"])
-def test_enabled_modes_add_only_tag_free_directive(
-    monkeypatch: pytest.MonkeyPatch, mode: str
+def test_enforce_adds_only_tag_free_directive(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    mode = "enforce"
     monkeypatch.setenv(COMMENTARY_POLICY_ENV, mode)
     assert "<" not in COMMENTARY_NO_STOP_DIRECTIVE
     assert ">" not in COMMENTARY_NO_STOP_DIRECTIVE

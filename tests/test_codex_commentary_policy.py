@@ -112,6 +112,16 @@ def test_extract_phase(
         "Нужен апрув.",
         "Подтвердите, пожалуйста.",
         "What do you want to do?",
+        "Можно применить изменения?",
+        "Should I proceed?",
+        "Хотите, чтобы я продолжил?",
+        "Можно применить изменения.",
+        "Хотите, чтобы я продолжил.",
+        "Should I proceed.",
+        "Нужно подтверждение владельца.",
+        "Подтвердите изменения.",
+        "Жду апрув.",
+        "Какой файл проверить?  \n\t",
     ],
 )
 def test_approval_and_question_markers_veto_commentary(text: str) -> None:
@@ -184,6 +194,19 @@ def test_decision(
         )
         == expected
     )
+
+
+def test_veto_ignores_approval_marker_before_the_tail() -> None:
+    text = "Awaiting plan approval. " + "Продолжаю проверку файлов. " * 500
+    assert len(text.encode("utf-8")) > 10 * 1024
+    assert not is_approval_or_question_veto(text)
+
+
+def test_caller_cannot_raise_continuation_cap() -> None:
+    assert evaluate_commentary_turn_end(
+        mode="enforce", last_phase="commentary", tool_calls_count=0,
+        continuations_used=1, max_continuations=5,
+    ) == CommentaryDecision("stop", "continuation_cap_reached", 1, False)
 
 
 # Пять кейсов из Stage 1 Dual Proof PoC, включая два наблюдавшихся ранних завершения.

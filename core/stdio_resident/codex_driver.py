@@ -16,6 +16,7 @@ from core.codex_auth_diagnostics import classify_codex_handshake_failure
 from core.codex_auth_metadata import inspect_codex_auth_status
 from core.exec_profile_codex_context import encode_codex_v2_turn, prepare_codex_v2_turn, verify_codex_clean_home as _verify_zc_clean_home  # noqa: F401
 from core.stdio_resident.codex_cli_args import append_cli_args as _append_cli_args, build_codex_argv as _build_codex_argv, build_zero_canon_argv as _build_zero_canon_argv, extract_cfg_arg as _extract_cfg_arg, has_flag as _has_flag, is_denied_cfg_key as _is_denied_cfg_key, zero_canon_overrides as _zero_canon_overrides  # noqa: F401  (приватные алиасы для обратной совместимости)
+from core.stdio_resident.codex_commentary_policy import CommentaryTurnTracker
 from core.stdio_resident.codex_item_activity import bind_active_turn
 from core.stdio_resident.codex_protocol_fsm import EffectKind, EventKind, ProtocolEffect, ProtocolEvent, ProtocolPhase, ProtocolState, transition
 from core.stdio_resident.codex_std_home import is_codex_std_clean_home_enabled, is_codex_usage_frame_guard_enabled, prepare_codex_std_home
@@ -28,7 +29,6 @@ from core.zero_canon_fs import prepare_codex_zero_canon_home
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "interrupted"})
 def _mapping(value: object) -> dict[str, Any] | None:
     return cast(dict[str, Any], value) if isinstance(value, dict) else None
-
 
 def _encode_frame(payload: Mapping[str, object]) -> bytes:
     return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
@@ -168,7 +168,6 @@ class CodexAppServerDriver(StreamJsonDriver):
 
 _HANDLE_STATE_ATTR: Final[str] = "_codex_v2_slot_state"
 
-
 @dataclass(slots=True)
 class _V2SlotState:
     """Per-process FSM state; `state.zero_canon` is the single source of truth for Zero-Canon mode."""
@@ -181,7 +180,7 @@ class _V2SlotState:
     handshake_acked: bool = False
     turn_proof: TurnProofRecorder | None = None
     last_turn_proof: TurnProofRecorder | None = None
-
+    commentary_tracker: CommentaryTurnTracker | None = None
 
 class CodexAppServerV2Driver(StreamJsonDriver):
     """Драйвер v2 хранит состояние FSM и Zero-Canon в TLS и восстанавливает его по handle при смене потока."""
@@ -407,16 +406,17 @@ class CodexAppServerV2Driver(StreamJsonDriver):
             effects = self._probe_effects(payload)
         else:
             effects = self._apply(ProtocolEvent(EventKind.SERVER_FRAME, payload, epoch=self._state.epoch))
-        if (rec := self._ctx().turn_proof) is not None:
+        slot = self._ctx()
+        if (rec := slot.turn_proof) is not None:
             if self._state.turn_id:
                 rec.record_turn(self._state.turn_id, self._state.epoch)
             if any(e.kind is EffectKind.EMIT_ERROR and e.payload.get("code") == "zero_canon_tool_event_forbidden" for e in effects):
                 rec.record_tool_event()
-        if (guard := self._ctx().usage_guard_enabled) is None:
-            guard = self._ctx().usage_guard_enabled = is_codex_usage_frame_guard_enabled()
+        if (guard := slot.usage_guard_enabled) is None:
+            guard = slot.usage_guard_enabled = is_codex_usage_frame_guard_enabled()
         with bind_active_turn(self._state.thread_id, self._state.turn_id):
             return codex_v2_effects_to_chunk(effects, payload, active_thread_id=self._state.thread_id,
-                                             active_turn_id=self._state.turn_id, guard_enabled=guard)
+                                             active_turn_id=self._state.turn_id, guard_enabled=guard, tracker=slot.commentary_tracker)
 
     @override
     def is_terminal(self, raw_line: str, decoded: DecodedChunk | None) -> bool:
