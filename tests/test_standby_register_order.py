@@ -108,12 +108,29 @@ def test_standby_register_spec_before_claim_no_lookup_error(
     ctx = TurnContext(model="gemini-helium", prompt="hi", effort="high", cwd=str(tmp_path))
     accel = ResidentAccelPolicy(demand_standby_enabled=True, pressure_admission_enabled=True)
     turn_policy = AgyTurnPolicy(accel=accel)
+    events: list[str] = []
+    orig_reg = standby.register_spec
+    orig_claim = standby.claim
+
+    def _trace_reg(pk, **kw):
+        events.append("register")
+        return orig_reg(pk, **kw)
+
+    def _trace_claim(pk, accel_obj, **kw):
+        assert events and events[0] == "register", f"claim called before register_spec: {events}"
+        assert pk in standby._specs
+        events.append("claim")
+        return orig_claim(pk, accel_obj, **kw)
+
+    standby.register_spec = _trace_reg  # type: ignore[method-assign]
+    standby.claim = _trace_claim  # type: ignore[method-assign]
     try:
         with caplog.at_level(logging.WARNING):
             req1 = SlotCreateRequest(key, ctx, 1, "fp", 30, turn_policy, 32768, 80, 0)
             out1 = create_agy_slot(deps, req1)
             assert out1 is not None
             assert out1.standby_hit is False
+            assert events[:2] == ["register", "claim"]
             deadline = monotonic() + 2.0
             while standby.stats().live_standby_slots < 1 and monotonic() < deadline:
                 sleep(0.01)
@@ -123,6 +140,7 @@ def test_standby_register_spec_before_claim_no_lookup_error(
             out2 = create_agy_slot(deps, req2)
             assert out2 is not None
             assert out2.standby_hit is True
+            assert "LookupError" not in caplog.text
     finally:
         standby.drain_and_shutdown()
 
