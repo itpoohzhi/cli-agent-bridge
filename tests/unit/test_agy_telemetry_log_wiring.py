@@ -10,7 +10,8 @@ import pytest
 from adapters.agy_live_bridge import log_effective_policy_if_enabled, log_turn_outcome_correlation
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from adapters.stdio_drivers.agy_pool_session import PoolFrame
-from adapters.stdio_drivers.agy_stream_driver import PoolDeps, ResidentAgyPool, _log_frame_decision
+from adapters.stdio_drivers.agy_resident_turn import log_frame_decision
+from adapters.stdio_drivers.agy_stream_driver import PoolDeps, ResidentAgyPool
 from core.agy_resident_home import PoolPolicy, ResidentHomeStore
 from core.agy_turn_policy import AgyTurnPolicy
 from core.backend_adapter import TurnContext
@@ -69,7 +70,13 @@ def test_frame_decision_and_live_bridge_events_reach_sink_only_when_diagnostics_
 ) -> None:
     policy = AgyTurnPolicy(diagnostics_enabled=enabled)
     frame = PoolFrame("frame_oversize", encoded_frame_bytes=MIN_FRAME_BYTES + 1)
-    _log_frame_decision(frame, "fallback", PoolPolicy(frame_clamp_bytes=MIN_FRAME_BYTES), policy)
+    log_frame_decision(
+        frame,
+        "fallback",
+        PoolPolicy(frame_clamp_bytes=MIN_FRAME_BYTES),
+        policy,
+        logging.getLogger("adapters.stdio_drivers.agy_stream_driver"),
+    )
     log_effective_policy_if_enabled(policy)
     log_turn_outcome_correlation(policy, req_id="req-7", lane="cold", outcome="completed")
     if not enabled:
@@ -117,7 +124,7 @@ def test_fallback_uses_len_frame_when_encoded_frame_bytes_is_none(
     measured: int | None, expected: int,
 ) -> None:
     frame = PoolFrame("slot_reap_unconfirmed", frame=b"{}\n", encoded_frame_bytes=measured)
-    monkeypatch.setattr(pool, "_acquire_slot", lambda *_: (None, "fallback", frame, None, None))
+    monkeypatch.setattr(pool, "_acquire_slot", lambda *_, **_k: (None, "fallback", frame, None, None))
     assert pool.execute_if_eligible(_context("hi"), None) is None
     (decision,) = sink
     assert "action=fallback reason=slot_reap_unconfirmed" in decision
