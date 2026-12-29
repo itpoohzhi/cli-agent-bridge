@@ -152,6 +152,23 @@ def classify_turn(facts: TurnRetentionFacts) -> Outcome:
     return Outcome.UNKNOWN
 
 
+def _is_nonneg_int(val: object) -> bool:
+    return type(val) is int and val >= 0
+
+
+def _is_pos_int(val: object) -> bool:
+    return type(val) is int and val >= 1
+
+
+def _has_complete_evidence(facts: TurnRetentionFacts) -> bool:
+    checks = (facts.transport, facts.isolation, facts.auxiliary_lane)
+    return (
+        facts.termination is Termination.CLEAN
+        and facts.integrity is Integrity.COMPLETE
+        and all(check is Check.OK for check in checks)
+    )
+
+
 def _decide_thinking_only(
     facts: TurnRetentionFacts, policy: RetentionPolicy, proof: SyncProof
 ) -> RetentionDecision:
@@ -161,23 +178,27 @@ def _decide_thinking_only(
         return RetentionDecision(outcome, retire, Reason.EXTENSION_DISABLED)
     tokens, streak = facts.output_tokens, facts.non_answer_streak
     token_limit, streak_limit = policy.max_output_tokens, policy.max_non_answer_streak
-    checks = (facts.transport, facts.isolation, facts.auxiliary_lane)
     if (
-        facts.termination is not Termination.CLEAN
-        or facts.integrity is not Integrity.COMPLETE
-        or any(check is not Check.OK for check in checks)
-        or (tokens is None or tokens < 0)
-        or (streak is None or streak < 1)
-        or (token_limit is None or token_limit < 0)
-        or (streak_limit is None or streak_limit < 1)
+        not _has_complete_evidence(facts)
+        or not _is_nonneg_int(tokens)
+        or not _is_nonneg_int(token_limit)
+        or not _is_pos_int(streak)
+        or not _is_pos_int(streak_limit)
     ):
         return RetentionDecision(outcome, retire, Reason.INCOMPLETE_EVIDENCE)
+    assert tokens is not None and token_limit is not None
+    assert streak is not None and streak_limit is not None
     if tokens > token_limit or streak > streak_limit:
         return RetentionDecision(outcome, retire, Reason.LIMIT_EXCEEDED)
     if proof.kind is ProofKind.CURRENT_CURSOR:
+        digest = proof.cursor_digest
+        if not (isinstance(digest, str) and bool(digest.strip())):
+            return RetentionDecision(outcome, retire, Reason.INCOMPLETE_EVIDENCE)
         if Capability.RESUMABLE_CURSOR not in policy.capabilities:
             return RetentionDecision(outcome, retire, Reason.CAPABILITY_UNPROVEN)
-        return RetentionDecision(outcome, Disposition.KEEP_RESUMABLE, Reason.CURRENT_CURSOR)
+        return RetentionDecision(
+            outcome, Disposition.KEEP_RESUMABLE, Reason.CURRENT_CURSOR
+        )
     if proof.kind is ProofKind.RESET_ACK:
         if Capability.FRESH_RESET not in policy.capabilities:
             return RetentionDecision(outcome, retire, Reason.CAPABILITY_UNPROVEN)
@@ -185,10 +206,9 @@ def _decide_thinking_only(
     return RetentionDecision(outcome, retire, Reason.NO_CHECKPOINT)
 
 
-def decide_retention(
-    facts: TurnRetentionFacts, policy: RetentionPolicy, proof: SyncProof
-) -> RetentionDecision:
-    outcome = classify_turn(facts)
+def _retirement_defects(
+    facts: TurnRetentionFacts, outcome: Outcome, proof: SyncProof
+) -> tuple[Reason, ...]:
     defects: list[Reason] = []
     if facts.lifecycle_stop is not None:
         defects.append(Reason(facts.lifecycle_stop.value))
@@ -207,20 +227,28 @@ def decide_retention(
         defects.append(Reason.EMPTY)
     if proof.kind != ProofKind.NONE and proof.turn != facts.turn:
         defects.append(Reason.STALE_PROOF)
+    return tuple(dict.fromkeys(defects))
+
+
+def decide_retention(
+    facts: TurnRetentionFacts, policy: RetentionPolicy, proof: SyncProof
+) -> RetentionDecision:
+    outcome = classify_turn(facts)
+    retire, resumable = Disposition.RETIRE, Disposition.KEEP_RESUMABLE
+    defects = _retirement_defects(facts, outcome, proof)
     if defects:
-        unique = tuple(dict.fromkeys(defects))
-        return RetentionDecision(outcome, Disposition.RETIRE, unique[0], unique[1:])
-    if proof.kind is ProofKind.LEGACY_CURRENT and outcome in (
-        Outcome.ANSWER, Outcome.TOOL_CALLS, Outcome.UNKNOWN
-    ):
-        return RetentionDecision(
-            outcome, Disposition.KEEP_RESUMABLE, Reason.LEGACY_CHECKPOINT
-        )
+        return RetentionDecision(outcome, retire, defects[0], defects[1:])
     if outcome is Outcome.THINKING_ONLY:
         return _decide_thinking_only(facts, policy, proof)
     if outcome is Outcome.UNKNOWN:
-        return RetentionDecision(outcome, Disposition.RETIRE, Reason.OUTCOME_UNKNOWN)
-    return RetentionDecision(outcome, Disposition.RETIRE, Reason.NO_CHECKPOINT)
+        return RetentionDecision(outcome, retire, Reason.OUTCOME_UNKNOWN)
+    answered = outcome in (Outcome.ANSWER, Outcome.TOOL_CALLS)
+    if proof.kind is ProofKind.LEGACY_CURRENT and answered:
+        if not _has_complete_evidence(facts):
+            return RetentionDecision(outcome, retire, Reason.INCOMPLETE_EVIDENCE)
+        return RetentionDecision(outcome, resumable, Reason.LEGACY_CHECKPOINT)
+    # Cursor and reset proofs are not checkpoints for answers or tool calls.
+    return RetentionDecision(outcome, retire, Reason.NO_CHECKPOINT)
 
 
 def build_turn_telemetry_event(

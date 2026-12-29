@@ -104,10 +104,10 @@ def parse_strict_bool(raw: object) -> bool | None:
 def resolve_seatbelt_deny_cwd_write_enabled(
     snapshot: Mapping[str, object] | None, env: Mapping[str, str],
 ) -> bool | None:
-    """Resolve snapshot over env; absent -> False, ``None`` -> explicit INVALID."""
+    """Resolve snapshot over env; absent -> False, present but blank/unknown -> ``None`` (INVALID)."""
     if isinstance(snapshot, Mapping) and SEATBELT_DENY_CWD_WRITE_FLAG in snapshot:
         return parse_strict_bool(snapshot[SEATBELT_DENY_CWD_WRITE_FLAG])
-    if SEATBELT_DENY_CWD_WRITE_FLAG in env and str(env[SEATBELT_DENY_CWD_WRITE_FLAG]).strip() != "":
+    if SEATBELT_DENY_CWD_WRITE_FLAG in env:
         return parse_strict_bool(env[SEATBELT_DENY_CWD_WRITE_FLAG])
     return False
 
