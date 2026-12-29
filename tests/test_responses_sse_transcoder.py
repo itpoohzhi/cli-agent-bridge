@@ -655,3 +655,192 @@ def test_terminal_reconcile_incomplete_and_empty_and_eof() -> None:
     assert broken.content == "PO"
     assert broken.finish == []
     assert broken.done == 0
+
+
+def test_terminal_reconcile_f039_shifted_output_index_text_and_reasoning() -> None:
+    text_event = {
+        "delta": "PONG",
+        "item_id": "msg_1",
+        "output_index": 1,
+        "content_index": 0,
+    }
+    seen, _ = _replay_terminal(
+        [("response.output_text.delta", text_event)], [_text_item("msg_1", "PONG")]
+    )
+    assert seen["content"] == "PONG"
+
+    summary_event = {
+        "delta": "think",
+        "item_id": "rs_1",
+        "output_index": 1,
+        "summary_index": 0,
+    }
+    seen, _ = _replay_terminal(
+        [("response.reasoning_summary_text.delta", summary_event)],
+        [_reasoning_item("rs_1", "think")],
+    )
+    assert seen["reasoning"] == "think"
+
+    run = _terminal_run(
+        _terminal_text_delta("PONG", 1), _terminal_event(_terminal_message("PONG"))
+    )
+    assert run.content == "PONG"
+    assert run.done == 1
+
+
+def test_terminal_reconcile_f039_mismatched_or_missing_item_id_same_index() -> None:
+    text_event = {
+        "delta": "PONG",
+        "item_id": "msg_a",
+        "output_index": 0,
+        "content_index": 0,
+    }
+    summary_event = {
+        "delta": "think",
+        "item_id": "rs_a",
+        "output_index": 0,
+        "summary_index": 0,
+    }
+    message = _text_item("msg_b", "PONG")
+    reasoning = _reasoning_item("rs_b", "think")
+    for drop_id in (False, True):
+        if drop_id:
+            del message["id"], reasoning["id"]
+        seen, _ = _replay_terminal(
+            [("response.output_text.delta", text_event)], [message]
+        )
+        assert seen["content"] == "PONG"
+        seen, _ = _replay_terminal(
+            [("response.reasoning_summary_text.delta", summary_event)], [reasoning]
+        )
+        assert seen["reasoning"] == "think"
+
+
+def test_terminal_reconcile_f039_unindexed_multi_part_consumed_sequentially() -> None:
+    kind = "response.output_text.delta"
+    output = [_text_item("msg_1", "A", "B")]
+    for address in ({"item_id": "msg_1", "output_index": 0}, {"output_index": 0}, {}):
+        first = (kind, {**address, "delta": "A"})
+        second = (kind, {**address, "delta": "B"})
+        assert _replay_terminal([first, second], output)[0]["content"] == "AB"
+        # Буфер израсходован однозначно: вторая часть досылается целиком.
+        assert _replay_terminal([first], output)[0]["content"] == "AB"
+        # Расхождение подавляет добор всех оставшихся кандидатов.
+        unknown = (kind, {**address, "delta": "X"})
+        assert _replay_terminal([unknown], output)[0]["content"] == "X"
+
+
+def test_terminal_reconcile_f032_mixed_metadata_both_orders() -> None:
+    from types import SimpleNamespace
+
+    from core.responses_terminal_reconcile import TerminalLedger
+
+    raw_reasoning = {
+        "type": "reasoning",
+        "id": "x_1",
+        "content": [{"type": "reasoning_text", "text": "PONG"}],
+    }
+    call_item = {**_terminal_call("PONG"), "id": "x_1"}
+    call = SimpleNamespace(item_id="x_1", output_index=0, streamed=True)
+    call_tail = {"tool_calls": [{"index": 0, "function": {"arguments": "G"}}]}
+    cases = (
+        (
+            "response.output_text.delta",
+            "content_index",
+            _text_item("x_1", "PONG"),
+            {"content": "G"},
+        ),
+        (
+            "response.reasoning_summary_text.delta",
+            "summary_index",
+            _reasoning_item("x_1", "PONG"),
+            {"reasoning_content": "G"},
+        ),
+        (
+            "response.reasoning_text.delta",
+            "content_index",
+            raw_reasoning,
+            {"reasoning_content": "G"},
+        ),
+        ("response.function_call_arguments.delta", "unused", call_item, call_tail),
+    )
+    orders = ((("x_1", "PO"), ("", "N")), (("", "P"), ("x_1", "ON")))
+    for kind, part_field, item, expected in cases:
+        for order in orders:
+            ledger = TerminalLedger()
+            for item_id, text in order:
+                event = {
+                    "item_id": item_id,
+                    "output_index": 0,
+                    part_field: 0,
+                    "delta": text,
+                }
+                ledger = ledger.observe(kind, event, (call,))
+            assert ledger.missing({"output": [item]}, (call,))[0] == [expected]
+
+
+def test_terminal_reconcile_f032_mixed_metadata_with_shifted_index() -> None:
+    kind = "response.output_text.delta"
+    address = {"output_index": 1, "content_index": 0}
+    events = [
+        (kind, {**address, "item_id": "msg_1", "delta": "PO"}),
+        (kind, {**address, "delta": "N"}),
+    ]
+    output = [_text_item("msg_1", "PONG"), _text_item("msg_2", "B")]
+    # Анонимный фрагмент принадлежит msg_1, хотя на позиции 1 теперь msg_2.
+    assert _replay_terminal(events, output)[0]["content"] == "PONGB"
+    assert _replay_terminal(events, output[:1])[0]["content"] == "PONG"
+
+
+def test_terminal_reconcile_f032_ambiguous_anonymous_not_assigned_to_first() -> None:
+    kind = "response.output_text.delta"
+    output = [_text_item("msg_1", "XA"), _text_item("msg_2", "XB")]
+    anonymous = {"delta": "X", "item_id": "", "content_index": 0}
+    # Два кандидата: фрагмент не присваивается первому и ничего не дублируется.
+    assert _replay_terminal([(kind, anonymous)], output)[0]["content"] == "X"
+
+    # output_index делает кандидата единственным, второй элемент восстанавливается.
+    indexed = {**anonymous, "output_index": 0}
+    assert _replay_terminal([(kind, indexed)], output)[0]["content"] == "XAXB"
+
+    # Невостребованный префикс подавляет добор целей без точного совпадения.
+    orphan = {
+        "delta": "XA",
+        "item_id": "msg_x",
+        "output_index": 7,
+        "content_index": 0,
+    }
+    assert _replay_terminal([(kind, orphan)], output)[0]["content"] == "XA"
+
+
+def test_terminal_reconcile_f001_call_args_delta_without_added_no_replay() -> None:
+    from core.responses_terminal_reconcile import TerminalLedger
+
+    kind = "response.function_call_arguments.delta"
+    event = {"delta": '{"q":', "item_id": "fc_1", "output_index": 0}
+    output = [_terminal_call('{"q":1}')]
+    seen, call_ids = _replay_terminal([(kind, event)], output)
+    assert call_ids == ["call_abc"]
+    assert seen["arguments"] == '{"q":1}'
+
+    deltas, _ = TerminalLedger().observe(kind, event).missing({"output": output}, ())
+    assert len(deltas) == 2
+    tail = {"index": 0, "function": {"arguments": "1}"}}
+    assert deltas[1] == {"tool_calls": [tail]}
+
+
+def test_terminal_reconcile_f001_undelivered_call_args_sent_in_full() -> None:
+    # Автомат не передаёт клиенту дельту без output_item.added, поэтому
+    # терминал обязан выдать аргументы целиком, а не только хвост '1}'.
+    delta: dict[str, object] = {
+        "type": "response.function_call_arguments.delta",
+        "sequence_number": 1,
+        "item_id": "fc_1",
+        "output_index": 0,
+        "delta": '{"q":',
+    }
+    run = _terminal_run(delta, _terminal_event(_terminal_call('{"q":1}')))
+    assert run.call_ids == ["call_abc"]
+    assert run.arguments == {0: '{"q":1}'}
+    assert run.finish == ["tool_calls"]
+    assert run.done == 1
