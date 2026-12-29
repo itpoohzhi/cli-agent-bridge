@@ -16,6 +16,7 @@ from core.responses_output_codec import (
     validate_responses_item,
     validate_responses_response,
 )
+from core.responses_terminal_reconcile import TerminalLedger, reconcile_terminal
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +36,7 @@ class _State:
     role_sent: bool = False
     terminal: bool = False
     calls: tuple[_Call, ...] = ()
+    ledger: TerminalLedger = TerminalLedger()
 
 
 def _chunk(
@@ -158,6 +160,8 @@ def _step(
         response = dict(response)
         if kind == "response.incomplete":
             response["status"] = "incomplete"
+        state, extra = reconcile_terminal(state, response, _chunk, _Call)
+        chunks.extend(extra)
         has_calls = bool(state.calls) or any(
             item.get("type") == "function_call" for item in response.get("output") or []
         )
@@ -183,6 +187,7 @@ def _step(
             )
         )
         state = replace(state, terminal=True)
+    state = replace(state, ledger=state.ledger.observe_chunks(chunks))
     if not state.role_sent and chunks and "error" not in chunks[0]:
         chunks.insert(0, _chunk(state, {"role": "assistant"}))
         state = replace(state, role_sent=True)
