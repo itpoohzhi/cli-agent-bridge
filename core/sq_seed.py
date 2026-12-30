@@ -7,7 +7,7 @@ import os
 import stat
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import cast
@@ -82,18 +82,31 @@ def classify_path_presence(path: Path, *, required: bool) -> PresenceStatus:
     if (present := path.exists()) or not required:
         return PresenceStatus.PRESENT if present else PresenceStatus.ABSENT_OPTIONAL
     raise ValueError(f"{PresenceStatus.ABSENT_REQUIRED.value}: {path}")
+def _archive_key(path: Path) -> tuple[int, int]:
+    suffix = path.name.rsplit(".superseded.", 1)[-1]
+    base, sep, seq = suffix.partition("_")
+    if base.isascii() and base.isdigit() and (not sep or (seq.isascii() and seq.isdigit())):
+        return int(base), int(seq) if sep else 0
+    return (-1, -1)
 def archive_superseded(path: Path, *, ts: float | None = None) -> Path | None:
-    """Атомарно архивировать старый файл кандидата в <name>.superseded.<ts>."""
-    if not path.exists():
+    """Атомарно архивировать старый файл кандидата в <name>.superseded.<s>[_<seq>]."""
+    if not os.path.lexists(path):
         return None
-    archive = path.with_name(f"{path.name}.superseded.{int(time.time() if ts is None else ts)}")
-    archive = path.with_name(f"{path.name}.superseded.{time.time_ns()}") if archive.exists() else archive
+    if not _is_reg_single(path):
+        raise ValueError(f"Unsafe SQ archive source: {path}")
+    sec = int(time.time() if ts is None else ts)
+    archive = path.with_name(f"{path.name}.superseded.{sec}")
+    if os.path.lexists(archive):
+        seqs = [k[1] for p in path.parent.glob(f"{path.name}.superseded.{sec}_*") if (k := _archive_key(p))[0] == sec]
+        seq = max(seqs, default=0) + 1
+        while os.path.lexists(archive := path.with_name(f"{path.name}.superseded.{sec}_{seq}")):
+            seq += 1
     atomic_replace_bytes(archive, path.read_bytes(), 0o600)
     return archive
 def restore_superseded(target_path: Path, archived_path: Path | None = None) -> Path | None:
-    """Восстановить свежайший архив .superseded.<ts> для pre-publish отката."""
-    found = [p for p in target_path.parent.glob(f"{target_path.name}.superseded.*") if _is_reg_single(p)] if archived_path is None else []
-    cand = archived_path if archived_path is not None else max(found, key=lambda p: (int(s) if (s := p.name.rsplit(".", 1)[-1]).isdigit() else 0, p.name), default=None)
+    """Восстановить свежайший архив .superseded.<s>[_<seq>] для pre-publish отката."""
+    found = [p for p in target_path.parent.glob(f"{target_path.name}.superseded.*") if _is_reg_single(p) and _archive_key(p)[0] >= 0] if archived_path is None else []
+    cand = archived_path if archived_path is not None else max(found, key=_archive_key, default=None)
     if cand is None or not _is_reg_single(cand):
         return None
     atomic_replace_bytes(target_path, cand.read_bytes(), 0o600)
@@ -104,8 +117,7 @@ def _max_deadline(record: object) -> float | None:
     m = cast(Mapping[str, object], record)
     return max((float(v) for k in _DL_KEYS if isinstance((v := m.get(k)), (int, float)) and not isinstance(v, bool) and math.isfinite(v)), default=None)
 def _checkpoint_ts(saved: CheckpointEnvelope | None) -> float | None:
-    meta = fields(saved) if saved is not None else ()
-    raw: object = getattr(saved, meta[2].name, None) if saved is not None and len(meta) >= 3 else None
+    raw: object = getattr(saved, "saved_at_s", None) if saved is not None else None
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         if not math.isfinite(raw) or raw < 0:
             raise ValueError("Invalid SQ donor checkpoint timestamp")
