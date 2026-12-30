@@ -28,6 +28,7 @@ EXPECTED_LOGGERS = {
     "core.turn_phase_span",
     "core.stdio_resident.codex_commentary_policy",
     "core.agy_prompt_tool_compactor",
+    "core.tool_emulation",
 }
 
 

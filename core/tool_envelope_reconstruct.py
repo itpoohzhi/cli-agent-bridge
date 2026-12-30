@@ -9,6 +9,7 @@ from typing import Literal, cast
 from core import tool_call_envelope as envelope
 from core.tool_brace_boundary_repair import is_early_arguments_close_shape
 from core.tool_schema_subset import normalize_tool_schemas, validate_schema_subset
+from core.tool_tail_contract import DEFAULT_MAX_EXTRA_BRACES, parse_object_with_allowed_tail
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +119,21 @@ def _has_structural_tag(raw: str) -> bool:
     return next(iter_structural_tags(raw, tags), None) is not None
 
 
+def _is_strict_extra_braces_envelope(raw: str) -> bool:
+    """True only for a valid strict JSON tool envelope with allowed trailing ``}`` noise."""
+    parsed = parse_object_with_allowed_tail(
+        raw, max_extra_braces=DEFAULT_MAX_EXTRA_BRACES, strict=True
+    )
+    if not parsed.ok or parsed.obj is None or parsed.tail_kind != "extra_braces":
+        return False
+    name = parsed.obj.get("name")
+    arguments = parsed.obj.get("arguments")
+    if not isinstance(name, str) or not name.strip() or not isinstance(arguments, dict):
+        return False
+    args = cast("dict[str, object]", arguments)
+    return not envelope._path_like(name) and not _identity_failure(parsed.obj, args)
+
+
 def reconstruct_tool_call(
     raw: str, tool_schemas: object = None, *, enabled: bool = False,
     json_repair_enabled: bool = False, v2_enabled: bool = False,
@@ -135,6 +151,8 @@ def reconstruct_tool_call(
         wrapped = _wrap_arguments(raw, schemas)
         if wrapped.outcome == "accept":
             return wrapped
+        if wrapped.reason == "invalid_suffix" and _is_strict_extra_braces_envelope(raw):
+            return ReconstructionResult("not_applicable")
         if is_early_arguments_close_shape(raw) and wrapped.reason in {
             "invalid_suffix", "undeclared_argument", "undeclared_tool", "schema_mismatch", "missing_required",
         }:
