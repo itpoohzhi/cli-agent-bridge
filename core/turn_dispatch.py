@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from collections.abc import Iterator
@@ -17,6 +18,8 @@ from core.backend_adapter import (
     TranscriptItem,
     TurnContext,
 )
+from core.lossless_transfer_policy import is_bounded_lossless_transfer_enabled
+from core.lossless_transfer_runtime import extract_expected_capacity_revision
 from core.request_id import current_request_id, is_valid as is_valid_request_id
 from core.runtime_env import synthesize_required_bash_desc_enabled
 from core.sizing_reservation import ReservationLease, get_default_ledger
@@ -30,21 +33,10 @@ from core.usage_fields import enrich_turn_usage_dict
 
 _UNBOUND: object = object()
 active_attempt_route_key: ContextVar[tuple[str, str] | None] = ContextVar("active_attempt_route_key", default=None)
-_TURN_OMIT_KEYS = frozenset(
-    {
-        "rpc", "request_id", "subagent_id",
-        "images",
-        "attached_existing",
-        "on_activity",
-        "register_pgid",
-        "cancel_event",
-        "exec_authorization_scope",
-        "exec_effective_profile",
-        "canonical_model",
-        "canonical_model_id",
-        "sizing_decision",
-    }
-)
+_TURN_OMIT_KEYS = frozenset({
+    "rpc", "request_id", "subagent_id", "images", "attached_existing", "on_activity",
+    "register_pgid", "cancel_event", "exec_authorization_scope", "exec_effective_profile", "canonical_model", "canonical_model_id", "sizing_decision",
+})
 
 
 class ToolSchemaScope:
@@ -232,6 +224,16 @@ def _turn_telemetry(
     )
 
 
+def _check_capacity_revision(handler: Any, ctx: dict[str, Any]) -> dict[str, Any] | None:
+    if not is_bounded_lossless_transfer_enabled(os.environ):
+        return None
+    expected_rev = extract_expected_capacity_revision(getattr(handler, "headers", None))
+    actual_rev = str(ctx.get("capacity_revision") or "")
+    if expected_rev and actual_rev and expected_rev != actual_rev:
+        return {"state": "capacity_revision_changed", "rc": 1, "http_status": 412, "error_kind": "capacity_revision_changed", "text": "", "usage": {}, "result": {}, "err": f"capacity revision changed: expected {expected_rev}, actual {actual_rev}", "tool_calls": [], "events": []}
+    return None
+
+
 def dispatch_turn(
     handler: Any, ctx: dict[str, Any], keepalive: Any, sse_writer: Any = None
 ) -> dict[str, Any]:
@@ -242,6 +244,8 @@ def dispatch_turn(
     adapter = srv.BACKENDS.get(ctx["backend"])
     if adapter is None:
         return {"state": "launcher_unavailable", "rc": 1, "text": "", "usage": {}, "result": {}, "err": "", "tool_calls": [], "events": []}
+    if (precond_err := _check_capacity_revision(handler, ctx)) is not None:
+        return precond_err
     adapter_id = getattr(adapter, "id", "")
     backend_key = str(ctx.get("backend") or adapter_id)
     model_key = str(ctx.get("canonical_model") or ctx.get("canonical_model_id") or ctx.get("model") or "")
@@ -257,18 +261,7 @@ def dispatch_turn(
     if sizing.mode == "enforce" and getattr(adapter, "kind", "") == "passthrough":
         lease = get_default_ledger().try_reserve(sizing.generation, sizing.applied.slot_rss_bytes)
         if lease is None:
-            return {
-                "state": "sizing_memory_admission",
-                "rc": 1,
-                "http_status": 503,
-                "text": "",
-                "usage": {},
-                "result": {},
-                "err": "sizing memory admission budget exhausted",
-                "tool_calls": [],
-                "events": [],
-                "backend_kind": getattr(adapter, "kind", ""),
-            }
+            return {"state": "sizing_memory_admission", "rc": 1, "http_status": 503, "text": "", "usage": {}, "result": {}, "err": "sizing memory admission budget exhausted", "tool_calls": [], "events": [], "backend_kind": getattr(adapter, "kind", "")}
     sizing_token = active_attempt_sizing.set(sizing)
     route_token = active_attempt_route_key.set((backend_key, model_key))
     try:
