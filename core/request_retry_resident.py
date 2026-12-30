@@ -32,23 +32,37 @@ _ALLOWED_ITEM_TYPES: Final[frozenset[str]] = frozenset(
         "imageGeneration",
         "subAgentActivity",
         "hookPrompt",
+        "userMessage",
+        "plan",
+        "contextCompaction",
+        "enteredReviewMode",
+        "exitedReviewMode",
         "other",
     }
 )
 _ALLOWED_TURN_STATUSES: Final[frozenset[str]] = frozenset(
-    {"completed", "failed", "cancelled", "incomplete", "interrupted", "none"}
+    {
+        "completed",
+        "failed",
+        "cancelled",
+        "canceled",
+        "incomplete",
+        "interrupted",
+        "inProgress",
+        "none",
+    }
 )
 _MAX_ITEM_TYPES: Final = 16
 _SAFE_MODEL_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._:/-]")
-_SAFE_ID_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._:-]")
+_SAFE_ID_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._:-]+")
 _LEGACY_DIAG_FORMAT: Final = (
     "resident_empty_result_diag model=%s reasoning=%s blocked_native_tools=%d"
     " items=%d last_phase=%s"
 )
 _V2_DIAG_FORMAT: Final = _LEGACY_DIAG_FORMAT + (
     " req_id=%s release=%s text_len=%d content_parts=%d delta_seen=%d"
-    " delta_dropped=%d item_no_turn=%d item_types=%s out_tok=%d"
-    " turn_status=%s saw_nonempty_delta=%s"
+    " delta_dropped=%d item_text_dropped=%d nonstring_text=%d item_no_turn=%d"
+    " item_types=%s out_tok=%d turn_status=%s saw_nonempty_delta=%s"
 )
 
 
@@ -74,13 +88,24 @@ def _sanitize_model(value: str) -> str:
 
 
 def _sanitize_id(value: object) -> str:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or _SAFE_ID_RE.fullmatch(value) is None:
         return "-"
-    return _SAFE_ID_RE.sub("", value)[:64] or "-"
+    return value[:64]
+
+
+def _release() -> str:
+    raw_sha = os.environ.get(GIT_SHA_ENV)
+    if raw_sha is None:
+        return "-"
+    if len(raw_sha) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in raw_sha):
+        return raw_sha[:12].lower()
+    return "unknown"
 
 
 def _sanitize_turn_status(value: object) -> str:
-    return value if isinstance(value, str) and value in _ALLOWED_TURN_STATUSES else "unknown"
+    if isinstance(value, str) and value in _ALLOWED_TURN_STATUSES:
+        return value
+    return "unknown"
 
 
 def _sanitize_item_type(value: object) -> str:
@@ -89,7 +114,7 @@ def _sanitize_item_type(value: object) -> str:
 
 def _sanitize_item_types(value: object) -> str:
     if not isinstance(value, str) or not value:
-        return ""
+        return "-"
     unique = dict.fromkeys(_sanitize_item_type(part) for part in value.split(","))
     return ",".join(list(unique)[:_MAX_ITEM_TYPES])
 
@@ -116,6 +141,8 @@ class EmptyResultDiag:
     out_tok: int = -1
     turn_status: str = "none"
     saw_nonempty_delta: bool = False
+    item_text_dropped: int = 0
+    nonstring_text: int = 0
 
 
 @dataclass(slots=True)
@@ -135,6 +162,9 @@ class EmptyResultDiagAccumulator:
     out_tok: int = -1
     turn_status: str = "none"
     saw_nonempty_delta: bool = False
+    item_text_dropped: int = 0
+    nonstring_text: int = 0
+    _v2_enabled: bool = field(default_factory=diag_v2_enabled, init=False, repr=False)
     _item_types: list[str] = field(default_factory=list, init=False, repr=False)
 
     @property
@@ -142,15 +172,18 @@ class EmptyResultDiagAccumulator:
         return ",".join(self._item_types)
 
     def observe(self, decoded: object) -> None:
-        if getattr(decoded, "reasoning", None):
+        if cast(object, getattr(decoded, "reasoning", None)):
             self.reasoning_seen = True
-        decoded_text: object = getattr(decoded, "text", None)
-        # Count decoded text before trimming; never log the text itself.
-        frame_text_len = len(decoded_text) if isinstance(decoded_text, str) else 0
-        self.text_len += frame_text_len
-        self._observe_usage(getattr(decoded, "usage", None))
 
-        raw = _as_mapping(getattr(decoded, "raw", None))
+        frame_text_len: int | None = None
+        if self._v2_enabled:
+            decoded_text = cast(object, getattr(decoded, "text", None))
+            # Count decoded text before trimming; never log the text itself.
+            frame_text_len = len(decoded_text) if isinstance(decoded_text, str) else 0
+            self.text_len += frame_text_len
+            self._observe_usage(cast(object, getattr(decoded, "usage", None)))
+
+        raw = _as_mapping(cast(object, getattr(decoded, "raw", None)))
         if raw is None:
             return
         prov = _as_mapping(raw.get("_bridge_provenance"))
@@ -163,62 +196,98 @@ class EmptyResultDiagAccumulator:
         ):
             self.blocked_native_tools += 1
 
-        phase = prov.get("agent_message_phase") if prov is not None else None
-        has_provenance_phase = isinstance(phase, str) and bool(phase)
-        if has_provenance_phase:
-            self.last_phase = _sanitize_phase(phase)
+        raw_phase = prov.get("agent_message_phase") if prov is not None else None
+        phase = _sanitize_phase(raw_phase) if isinstance(raw_phase, str) and raw_phase else None
+        if phase is not None:
+            self.last_phase = phase
 
         method = raw.get("method")
         params = _as_mapping(raw.get("params"))
-        if method == "item/completed" or (prov is not None and prov.get("item_completed") is True):
-            self._observe_completed_item(params, frame_text_len, has_provenance_phase)
-        if method == "item/agentMessage/delta":
-            self.delta_seen += 1
-            delta = params.get("delta") if params is not None else None
-            if isinstance(delta, str) and delta:
-                self.saw_nonempty_delta = True
-        turn = _as_mapping(params.get("turn")) if params is not None else None
-        if turn is not None and "status" in turn:
-            self.turn_status = _sanitize_turn_status(turn["status"])
+        if method == "item/completed":
+            self._observe_completed_item(params, frame_text_len, phase)
+        elif prov is not None and prov.get("item_completed") is True:
+            self._observe_completed_item(params, None, phase)
+        if frame_text_len is not None:
+            self._observe_v2_event(method, params, frame_text_len)
 
     def _observe_usage(self, value: object) -> None:
         usage = _as_mapping(value)
         if usage is None:
             return
-        for key in ("output_tokens", "completion_tokens"):
+        for key in ("output_tokens", "completion_tokens", "outputTokens"):
             count = usage.get(key)
             if isinstance(count, int) and not isinstance(count, bool):
                 self.out_tok = max(self.out_tok, count)
 
+    def _observe_v2_event(
+        self,
+        method: object,
+        params: Mapping[str, object] | None,
+        frame_text_len: int,
+    ) -> None:
+        if method == "item/completed":
+            turn_id = params.get("turnId") if params is not None else None
+            if not isinstance(turn_id, str) or not turn_id.strip():
+                self.item_no_turn += 1
+        elif method == "item/agentMessage/delta":
+            self.delta_seen += 1
+            delta = params.get("delta") if params is not None else None
+            if isinstance(delta, str) and delta:
+                self.saw_nonempty_delta = True
+                if frame_text_len == 0:
+                    self.delta_dropped += 1
+            elif delta is not None and not isinstance(delta, str):
+                self.nonstring_text += 1
+                if frame_text_len == 0:
+                    self.delta_dropped += 1
+        elif method == "turn/completed" and params is not None:
+            turn = _as_mapping(params.get("turn"))
+            status = turn.get("status") if turn is not None else None
+            if status is not None:
+                self.turn_status = _sanitize_turn_status(status)
+
     def _observe_completed_item(
         self,
         params: Mapping[str, object] | None,
-        frame_text_len: int,
-        has_provenance_phase: bool,
+        frame_text_len: int | None,
+        provenance_phase: str | None,
     ) -> None:
         self.items_seen += 1
-        if params is None or params.get("turnId") is None:
-            self.item_no_turn += 1
         item = _as_mapping(params.get("item")) if params is not None else None
         if item is None:
             return
-        item_type = _sanitize_item_type(item.get("type"))
+        raw_item_type = item.get("type")
+        if raw_item_type == "agentMessage" and provenance_phase is None:
+            phase = item.get("phase")
+            if isinstance(phase, str) and phase:
+                self.last_phase = _sanitize_phase(phase)
+        if frame_text_len is None:
+            return
+
+        item_type = _sanitize_item_type(raw_item_type)
         if len(self._item_types) < _MAX_ITEM_TYPES and item_type not in self._item_types:
             self._item_types.append(item_type)
         if item_type != "agentMessage":
             return
 
-        if not has_provenance_phase:
-            phase = item.get("phase")
-            if isinstance(phase, str) and phase:
-                self.last_phase = _sanitize_phase(phase)
-
         content = item.get("content")
-        part_count = len(content) if isinstance(content, list) else 0
-        self.content_parts += part_count
-        item_text = item.get("text")
-        if frame_text_len == 0 and (part_count or (isinstance(item_text, str) and item_text)):
-            self.delta_dropped += 1
+        parts = cast(list[object], content) if isinstance(content, list) else []
+        self.content_parts += len(parts)
+        text_values = [item.get("text")] + [
+            part.get("text") for part in map(_as_mapping, parts) if part is not None
+        ]
+        if content is not None and not isinstance(content, list):
+            self.nonstring_text += 1
+        if any(value is not None and not isinstance(value, str) for value in text_values):
+            self.nonstring_text += 1
+        if (
+            frame_text_len == 0
+            and not self.saw_nonempty_delta
+            and item.get("phase") != "commentary"
+            and provenance_phase != "commentary"
+            and any(isinstance(value, str) and value for value in text_values)
+        ):
+            self.item_text_dropped += 1
 
     def snapshot(self) -> EmptyResultDiag:
         return EmptyResultDiag(
@@ -236,7 +305,29 @@ class EmptyResultDiagAccumulator:
             out_tok=self.out_tok,
             turn_status=_sanitize_turn_status(self.turn_status),
             saw_nonempty_delta=self.saw_nonempty_delta,
+            item_text_dropped=self.item_text_dropped,
+            nonstring_text=self.nonstring_text,
         )
+
+
+def _v2_diag_fields(
+    context: Mapping[str, object], diag: EmptyResultDiag
+) -> tuple[str | int | bool, ...]:
+    return (
+        _sanitize_id(context.get("_request_id") or context.get("request_id")),
+        _release(),
+        diag.text_len,
+        diag.content_parts,
+        diag.delta_seen,
+        diag.delta_dropped,
+        diag.item_text_dropped,
+        diag.nonstring_text,
+        diag.item_no_turn,
+        _sanitize_item_types(diag.item_types),
+        diag.out_tok,
+        _sanitize_turn_status(diag.turn_status),
+        diag.saw_nonempty_delta is True,
+    )
 
 
 def check_empty_terminal(
@@ -265,23 +356,7 @@ def check_empty_terminal(
         _sanitize_phase(d.last_phase),
     )
     if diag_v2_enabled():
-        req_id = context.get("_request_id") or context.get("request_id") or "-"
-        release = os.environ.get(GIT_SHA_ENV) or "-"
-        logger.warning(
-            _V2_DIAG_FORMAT,
-            *legacy_fields,
-            _sanitize_id(req_id),
-            _sanitize_id(release)[:12],
-            d.text_len,
-            d.content_parts,
-            d.delta_seen,
-            d.delta_dropped,
-            d.item_no_turn,
-            _sanitize_item_types(d.item_types),
-            d.out_tok,
-            _sanitize_turn_status(d.turn_status),
-            d.saw_nonempty_delta is True,
-        )
+        logger.warning(_V2_DIAG_FORMAT, *legacy_fields, *_v2_diag_fields(context, d))
     else:
         logger.warning(_LEGACY_DIAG_FORMAT, *legacy_fields)
     raise ResidentStreamError("empty_result", code="empty_result")
