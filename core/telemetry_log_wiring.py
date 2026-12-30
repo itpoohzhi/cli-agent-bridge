@@ -33,6 +33,7 @@ def configure_info_logger(logger_name: str, sink: Callable[[str], None]) -> logg
 
 
 RESIDENT_INFO_LOGGERS: tuple[str, ...] = (
+    "adapters.agy_runtime",
     "adapters.agy_turn_resume",
     "adapters.stdio_drivers.agy_pool_eligibility",
     "adapters.stdio_drivers.agy_pool_session",
