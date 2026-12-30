@@ -257,40 +257,42 @@ def _regex_import_bindings(tree: ast.AST) -> set[str]:
     bindings: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                root = alias.name.split(".", 1)[0]
-                if root in _REGEX_ROOTS:
-                    bindings.add(alias.asname or root)
-        elif isinstance(node, ast.ImportFrom):
-            root = (node.module or "").split(".", 1)[0]
-            if root in _REGEX_ROOTS:
-                bindings.update(alias.asname or alias.name for alias in node.names)
+            bindings.update(a.asname or r for a in node.names if (r := a.name.split(".", 1)[0]) in _REGEX_ROOTS)
+        elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".", 1)[0] in _REGEX_ROOTS:
+            bindings.update(a.asname or a.name for a in node.names)
     return bindings
 
 
 def test_sq_status_hot_path_avoids_review_regex_and_file_io() -> None:
     tree = ast.parse(inspect.getsource(model_penalty_sq))
-    cls = next(
-        node for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "ModelPenaltySQ"
-    )
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ModelPenaltySQ")
     forbidden = {"next_review_after_s", "open", *_REGEX_ROOTS, *_regex_import_bindings(tree)}
-    methods = {
-        node.name: node for node in cls.body if isinstance(node, ast.FunctionDef)
-    }
+    methods = {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef)}
     for name in ("status", "_read_state"):
-        method = methods[name]
-        assert not _regex_import_bindings(method)
-        seen = {
-            node.id if isinstance(node, ast.Name) else node.attr
-            for node in ast.walk(method)
-            if isinstance(node, (ast.Name, ast.Attribute))
-        }
+        assert not _regex_import_bindings(methods[name])
+        seen = {n.id if isinstance(n, ast.Name) else n.attr for n in ast.walk(methods[name]) if isinstance(n, (ast.Name, ast.Attribute))}
         assert not (seen & forbidden), (name, seen & forbidden)
 
 
 def test_sq_expiry_docstring_names_probe_ratchet() -> None:
     doc = inspect.getdoc(PairHealthOwner.reconcile_expiries)
-    assert doc is not None
-    assert "Явно завершает" not in doc
-    assert "RATCHET-SQ-PROBE-001" in doc
+    assert doc is not None and "Явно завершает" not in doc and "RATCHET-SQ-PROBE-001" in doc
+
+
+def test_v2_plus_sq_delegates_parity_and_non_live_count(monkeypatch, tmp_path) -> None:
+    """Проверяет v2+SQ проекцию LIVE-пары с quota hold и счётчик non_live_pairs."""
+    from types import SimpleNamespace
+    import core.quarantine_v2_adapter as qv2
+    from core.sq_transition import PairHealthRecord
+    from core.sq_types import ConfigSnapshot, HealthState, PairKey
+    now, pair = 1_700_000_000.0, PairKey("m-live-hold", "agy")
+    tracker = qv2.QuarantineV2Tracker(qv2.QuarantineV2Settings.from_env({"BRIDGE_QUARANTINE_V2_STATE_DIR": str(tmp_path)}), clock=lambda: now)
+    for respect in (True, False):
+        owner = PairHealthOwner(ConfigSnapshot(enabled=True, respect_quota_signal=respect))
+        owner.restore_records((PairHealthRecord(pair=pair, state=HealthState.LIVE, quota_hold_until_s=now + 60.0),))
+        fake_rt = SimpleNamespace(owner=owner, _config=owner._config, is_enabled=lambda: True, decide_route=lambda m, t, now_s=None, _o=owner: _o.decide(PairKey(m, t), now if now_s is None else now_s, 0))
+        monkeypatch.setattr(qv2, "get_runtime", lambda _rt=fake_rt: _rt)
+        payload = tracker.get_quarantine_payload()
+        assert payload["sq_capacity"]["non_live_pairs"] == 0
+        rows = payload["penalized_models"]
+        assert (len(rows) == 1 and rows[0]["model"] == pair.model_id and rows[0]["key"] == f"{pair.model_id}|{pair.transport_id}") if respect else rows == []

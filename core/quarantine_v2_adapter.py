@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 from core.quarantine_cache_sync import QuotaCache, canonical_transport, mirror_quarantine
 from core.quarantine_machine import EngineContext, Event, Ledger, LedgerError, acquire_probe
@@ -281,18 +281,16 @@ class QuarantineV2Tracker:
                     "hard_exclude_error": layer.error, "last_tick_at": last_tick, "read_error": read_err, "records_count": len(records_view),
                     "records": records_view, "config_sources": dict(self._settings.config_sources), **self._mode_meta()})
         if (runtime := get_runtime()).is_enabled():
-            from core import quarantine_projection as projection
-            records, max_pairs = runtime.owner.snapshot_records_readonly()
-            sq_entries: list[dict[str, Any]] = []
-            for record in records:
-                key, until = f"{record.pair.model_id}|{record.pair.transport_id}", max(float(record.quarantine_until_s), float(record.quota_hold_until_s))
-                if record.state.value != "LIVE" or until > now:
-                    last_err = outcome.value if (outcome := record.last_outcome) is not None and outcome != type(outcome).SUCCESS else None
-                    sq_entries.append(projection.project_sq_admin_entry(
-                        dict(model=key, fails=record.consecutive_failures, is_penalized=True, penalized_until=until, remaining_cooldown=max(0.0, until - now), last_fail_at=0.0, last_error=last_err),
-                        now_s=now, transport=record.pair.transport_id, key=key, state=record.state.value, last_detail=str(record.last_detail or "")))
-            merged = projection.merge_v2_and_sq_entries(penalized, sq_entries)
-            cap = projection.build_sq_capacity_summary(tracked_pairs=len(records), max_pairs=max_pairs, non_live_pairs=len(sq_entries))
+            from core.model_penalty_sq import ModelPenaltySQ
+            from core.quarantine_projection import merge_v2_and_sq_entries
+            sq = ModelPenaltySQ()
+            q_fn = getattr(self._quota_cache, "expires_at", None) or getattr(
+                runtime.owner, "quota_expires_fn", None
+            )
+            if callable(q_fn):
+                sq.set_quota_expires_fn(cast(Callable[[str], float], q_fn))
+            sq_entries, cap = sq.admin_snapshot_entries(runtime, now)
+            merged = merge_v2_and_sq_entries(penalized, sq_entries)
             payload.update(penalized_count=len(merged), penalized_models=merged, sq_capacity=cap)
         return payload
     def start_ticker(self, stop_event: threading.Event | None = None) -> threading.Thread:

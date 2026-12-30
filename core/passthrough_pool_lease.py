@@ -159,20 +159,20 @@ def _validate_egress_profile(
 
 
 def _record_lease_telemetry(exchange: Any, lease: LeaseAcquisition) -> None:
-    meta_fn = getattr(getattr(getattr(exchange, "sink", None), "_handler", None), "_telemetry_meta", None)
+    handler = getattr(getattr(exchange, "sink", None), "_handler", None)
+    if handler is not None:
+        setattr(handler, "_slot_ref", lease_slot_ref(lease))
     slot_label = (lease.account_id or lease.slot_id or "").strip()
     is_secret = isinstance(secret := lease.secret_value, str) and slot_label in (secret, secret.strip())
-    if callable(meta_fn) and slot_label and not (is_secret or "@" in slot_label or slot_label.lower().startswith(_SECRET_PREFIXES)):
+    if callable(meta_fn := getattr(handler, "_telemetry_meta", None)) and slot_label and not (is_secret or "@" in slot_label or slot_label.lower().startswith(_SECRET_PREFIXES)):
         try:
             meta_fn(account_id=slot_label)
         except Exception as exc:
             _LOG.debug("[pool-lease] telemetry meta hook failed: %s", type(exc).__name__)
 
-
 def lease_slot_ref(lease: LeaseAcquisition) -> str:
     from core.attempt_attribution import make_slot_ref
     return make_slot_ref((lease.account_id or lease.slot_id or "").strip(), trusted_owner=True)
-
 
 def _cache_series_session_id(adapter: Any, exchange: Any, headers: Mapping[str, Any]) -> str | None:
     if not cache_series_affinity_enabled():

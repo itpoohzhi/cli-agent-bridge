@@ -147,6 +147,7 @@ def test_lease_telemetry_does_not_expose_email(monkeypatch: pytest.MonkeyPatch) 
         exchange=SimpleNamespace(sink=SimpleNamespace(_handler=handler)),
         lease=lease,
     )
+    assert handler._slot_ref == slot_ref
     handler._telemetry_meta.assert_not_called()
 
 
