@@ -414,6 +414,12 @@ class AgyConfigResolver:
             "shadowed": shadowed,
         }
 
+    def limit_source_for_snapshot(self) -> tuple[str, bool]:
+        """Возвращает источник `max_chunks` и признак затенения без lazy reload."""
+        with self._lock:
+            agy_data = self._last_agy_data
+        return resolve_limit_source(self._startup_env, agy_data)
+
     def scrubbed_child_env(self, base_env: Mapping[str, str]) -> dict[str, str]:
         """Возвращает копию `base_env` строго без ключей моста (THREAT-002)."""
         return {

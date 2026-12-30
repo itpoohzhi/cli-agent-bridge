@@ -16,7 +16,7 @@ from adapters.stdio_drivers.agy_config import load_agy_resident_config
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from adapters.stdio_drivers.agy_admission import PendingAdmissionTable
 from adapters.stdio_drivers.agy_frame_policy import resolve_effective_threshold
-from adapters.stdio_drivers.agy_resident_turn import active_standby_count, admit_with_policy, build_turn_span, evaluate_parse_error_retention, finish_turn_span, log_frame_decision, wrap_ttft_activity
+from adapters.stdio_drivers.agy_resident_turn import active_standby_count, admit_with_policy, build_turn_span, evaluate_parse_error_retention, finish_turn_span, is_slot_early_stop_latched, log_frame_decision, new_early_stop_latch, record_slot_early_stop_on_retire, wrap_ttft_activity
 from adapters.stdio_drivers.agy_pool_delivery import PoolReadContext, maybe_plan_cold_chunking, read_pool_turn
 from adapters.stdio_drivers.agy_pool_eligibility import EligibilityDecision, ModelAllowedFn, PoolAction, classify_eligibility, log_pool_decision, log_pool_retire
 from adapters.stdio_drivers.agy_pool_reap import PoolLifecycle, ReapTarget, reap_slot
@@ -94,7 +94,7 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
     def __init__(self, launcher_path: str, home_store: ResidentHomeStore, *, policy: PoolPolicy | None = None, deps: PoolDeps | None = None) -> None:
         super().__init__(policy if policy is not None else PoolPolicy())
         self._launcher_path, self._home_store, self._deps = launcher_path, home_store, deps if deps is not None else PoolDeps()
-        self._base_env, self._pending_admissions = dict(self._deps.base_env), PendingAdmissionTable()
+        self._base_env, self._pending_admissions, self._early_stop_latch = dict(self._deps.base_env), PendingAdmissionTable(), new_early_stop_latch()
         self._load_turn_policy = self._deps.policy_fn or (partial(load_agy_turn_policy, env=self._base_env) if self._base_env else AgyTurnPolicy)
         self._driver = self._deps.driver if self._deps.driver is not None else AgyStreamJsonDriver(load_agy_resident_config(self._base_env))
         self._admission, self._standby_runtime, self._owns_standby = build_default_pool_runtime(self._home_store, self._driver, self._source_home, admission=self._deps.admission, standby_runtime=self._deps.standby_runtime, transport_factory=self._deps.transport_factory, clock=self._deps.clock)
@@ -179,10 +179,10 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         if next_gen < 0:
             return None, "fallback", PoolFrame("slot_busy"), None, None
         if reused is not None:
-            cur_pol = policy_digest_of(turn.turn_policy)
-            pol_flip = bool(reused.spawn_policy_digest and reused.spawn_policy_digest != cur_pol)
-            ok_shape = not pol_flip and reused.turns > 0 and fingerprint == reused.spawn_shape_fp
-            retry = PoolFrame("policy_changed" if pol_flip else "shape_changed") if not ok_shape else (PoolFrame("print_timeout_insufficient") if reused.spawn_print_timeout_s < required_s else warm_frame(ctx, self._driver, policy, fingerprint, reused.last_fingerprint, reused.last_checkpoint))
+            pol_flip = bool(reused.spawn_policy_digest and reused.spawn_policy_digest != policy_digest_of(turn.turn_policy))
+            latched = is_slot_early_stop_latched(self._early_stop_latch, key.canonical_key(), reused.epoch, self._base_env)
+            ok_shape = not pol_flip and not latched and reused.turns > 0 and fingerprint == reused.spawn_shape_fp
+            retry = PoolFrame("policy_changed" if pol_flip else ("early_stop_latched" if latched else "shape_changed")) if not ok_shape else (PoolFrame("print_timeout_insufficient") if reused.spawn_print_timeout_s < required_s else warm_frame(ctx, self._driver, policy, fingerprint, reused.last_fingerprint, reused.last_checkpoint))
             if retry.frame:
                 prep = prepare_warm_turn(reused.reasoning_state, reused.epoch, policy_eval=self._policy_eval, max_idx_fn=self._deps.max_idx_fn)
                 if prep.allowed:
@@ -244,6 +244,7 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
                 ret = evaluate_parse_error_retention(result=result, is_alive=bool(getattr(slot.transport, "is_alive", lambda: False)()), owns_slot=owns_slot(), lane_poisoned=bool(lane is not None and lane.retire_required), clean_boundary=bool(clean_ok), base_env=self._base_env)
                 if lane is None or not lane.retire_required:
                     log_pool_retire(ret.reason, "execute")
+                record_slot_early_stop_on_retire(self._early_stop_latch, slot.key.canonical_key(), epoch, result, self._base_env, _LOG)
                 self._retire(slot)
                 return result
             checkpoint = checkpoint_for(ctx, fingerprint, result)

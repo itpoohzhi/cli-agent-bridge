@@ -1,9 +1,8 @@
 """Изолированный stdio-рантайм AGY без HTTP и состояния legacy-моста."""
-
 from __future__ import annotations
-
 import contextlib
 import io
+import logging
 import os
 import select
 import shutil
@@ -17,15 +16,12 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 from typing import TypedDict, Unpack, cast
-
-# fmt: off
 from adapters.agy_cid_binding import AgyCidBinder
 from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot
 from adapters.agy_image_names import staged_image_name as _staged_image_name
 from adapters.agy_live_bridge import format_cold_live_invalidated_err, get_default_flag_store
 from adapters.agy_reasoning_runner import RunnerConfig, evaluate_sqlite_reasoning_policy
-from adapters.agy_turn_delivery import (_Delivery, _eligible_dir, _read_anchor as _read_anchor,
-    TurnRunner as AgyReasoningRunner, turn_resources)
+from adapters.agy_turn_delivery import _Delivery, _eligible_dir, _read_anchor as _read_anchor, TurnRunner as AgyReasoningRunner, turn_resources
 from adapters.agy_state import AgyAdapterState
 from adapters.agy_turn_resume import AgyLaunch, AgyTurnResume, ResumeAttempt, ResumeRequest
 from adapters.agy_turn_stream import AgyTurnStream as _TurnStream
@@ -41,10 +37,10 @@ from core.backend_adapter import BackendProtocolError, BackendUnavailable, Strea
 from core.document_materializer import materialize_documents_to_dir
 from core.context_overflow_wire import build_context_overflow_request_error
 from core.lossless_chunker import ChunkLimitExceededError
+from core.lossless_delivery_capacity import evaluate_delivery_capacity, is_delivery_capacity_ssot_enabled
 from core.lossless_turn_delivery import AckAction, SyntheticAckGate, TurnFramePlan, build_cold_turn_frames
 from core.stdio_resident.terminal_reconcile import TerminalTextReconciler, should_reconcile_protocol
 from core.tool_emulation import LiveParserError
-# fmt: on
 
 __all__ = ("AgyTurnPolicy", "AgyRuntime")
 
@@ -249,14 +245,18 @@ class AgyRuntime:
 
     def _build_delivery_plan(self, prompt: str, ctx: TurnContext, snap: AgyConfigSnapshot) -> TurnFramePlan:
         """Строит план кадров ДО спавна: переполнение даёт 413 без лишнего процесса."""
+        encoder = AgyStreamJsonDriver(snap.resident).encode_turn
         try:
-            return build_cold_turn_frames(prompt, single_frame_encoder=AgyStreamJsonDriver(snap.resident).encode_turn,
-                limits=snap.lossless, framing_enabled=snap.chunk_framing_enabled, tool_emulation=ctx.emulate_tools)
-        except ChunkLimitExceededError as exc:
-            # RATCHET-CTX-OVERFLOW-001: единственный эмиттер фасада, без текста промпта.
-            raise build_context_overflow_request_error(
-                detail=f"resident prompt exceeds lossless max_chunks ({exc.max_chunks}) capacity",
-                prompt_raw=prompt.encode("utf-8"), reason="lossless_max_chunks_exceeded") from exc
+            return build_cold_turn_frames(prompt, single_frame_encoder=encoder, limits=snap.lossless, framing_enabled=snap.chunk_framing_enabled, tool_emulation=ctx.emulate_tools)
+        except Exception as exc:
+            if not isinstance(exc, ChunkLimitExceededError) and not (any(c.__name__ == "ResidentRequestError" for c in type(exc).__mro__) and getattr(exc, "http_status", None) == 413 and getattr(exc, "code", None) == "context_length_exceeded" and is_delivery_capacity_ssot_enabled()):
+                raise
+            if not is_delivery_capacity_ssot_enabled():
+                raise build_context_overflow_request_error(detail=f"resident prompt exceeds lossless max_chunks ({cast(ChunkLimitExceededError, exc).max_chunks}) capacity", prompt_raw=prompt.encode("utf-8"), reason="lossless_max_chunks_exceeded") from exc
+            src, shadowed = self._config_resolver.limit_source_for_snapshot() if callable(getattr(self._config_resolver, "limit_source_for_snapshot", None)) else ("default", False)
+            decision = evaluate_delivery_capacity(prompt, single_frame_encoder=encoder, limits=snap.lossless, framing_enabled=snap.chunk_framing_enabled, tool_emulation=ctx.emulate_tools, limit_source=src)
+            logging.getLogger(__name__).warning("delivery_capacity_rejected %s shadowed=%s", decision.to_error_payload(), shadowed)
+            raise build_context_overflow_request_error(detail=f"resident prompt exceeds lossless max_chunks ({decision.max_chunks}) capacity", prompt_raw=prompt.encode("utf-8"), reason=decision.reason or "lossless_max_chunks_exceeded") from exc
 
     def _deliver_framed(self, process: subprocess.Popen[bytes], delivery: _Delivery, plan: TurnFramePlan) -> TurnResult:
         """Дожидается ACK каждого synthetic-кадра и дренирует stdout перед следующей записью."""
