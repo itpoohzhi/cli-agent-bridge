@@ -7,12 +7,13 @@ import logging
 import os
 import traceback
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Final, cast
 
 from core.attachment_contract import AttachmentError
 from core.log_redaction import redact_log_text
 from core.request_id import current_request_id
-from core.runtime_env import positive_int
+from core.resident_identity import ResidentRequestError
+from core.runtime_env import env_bool, positive_int
 from core.sq_http_boundary import (
     SQRequestBoundaryState,
     handle_sq_http_error,
@@ -26,6 +27,75 @@ from core.stdio_resident.sse_error_bridge import (
 from core.transport_settings import TransportControlError
 
 _LOG = logging.getLogger(__name__)
+RESIDENT_HTTP_BOUNDARY_ENV: Final[str] = "BRIDGE_RESIDENT_HTTP_BOUNDARY_ENABLED"
+
+
+def is_resident_http_boundary_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Возвращает состояние флага HTTP-границы ошибок ResidentRequestError."""
+    return env_bool(os.environ if env is None else env, (RESIDENT_HTTP_BOUNDARY_ENV,), False)
+
+
+def _is_resident_capacity_error(exc: BaseException) -> bool:
+    from core.context_overflow_wire import ResidentCapacityRequestError
+
+    return isinstance(exc, ResidentCapacityRequestError)
+
+
+def resolve_resident_request_error_wire(exc: ResidentRequestError) -> tuple[int, dict[str, object]]:
+    """Возвращает (http_status, JSON-тело) для ResidentRequestError."""
+    if _is_resident_capacity_error(exc):
+        wire_body: object = getattr(exc, "wire_body", None)
+        if isinstance(wire_body, Mapping):
+            return exc.http_status, dict(cast(Mapping[str, object], wire_body))
+    return exc.http_status, {
+        "error": {"type": "invalid_request_error", "code": exc.code, "message": str(exc)},
+    }
+
+
+def _record_resident_request_lease_terminal(
+    handler: Any, lease: Any, exc: ResidentRequestError
+) -> None:
+    if lease is None or getattr(handler, "_resident_lease_terminal_for", None) is lease:
+        return
+    setattr(handler, "_resident_lease_terminal_for", lease)
+    if exc.http_status == 413:
+        discard: object = getattr(lease, "record_discard", None)
+        if callable(discard):
+            discard(exc.code)
+        return
+    failure: object = getattr(lease, "record_failure", None)
+    if callable(failure):
+        failure(exc)
+
+
+def handle_resident_json_request_error(
+    handler: Any, lease: Any, exc: ResidentRequestError, log_fn: Any = None
+) -> bool:
+    """Отправляет pre-commit JSON-ответ для ResidentRequestError с одним терминалом lease."""
+    if not is_resident_http_boundary_enabled() and not _is_resident_capacity_error(exc):
+        return False
+    state = sq_request_boundary(handler)
+    already_sent = (
+        bool(getattr(handler, "_headers_already_sent", False))
+        or state.phase is not SQRequestBoundaryState.NOT_STARTED
+    )
+    if already_sent:
+        return False
+    status, body = resolve_resident_request_error_wire(exc)
+    _record_resident_request_lease_terminal(handler, lease, exc)
+    if callable(log_fn):
+        with contextlib.suppress(Exception):
+            safe_msg = _clean_single_line(redact_log_text(str(exc)))[: _error_log_max_chars()]
+            log_fn(f"resident_request_error status={status} code={exc.code} err={safe_msg!r}")
+    handler._response_status = status
+    state.commit()
+    state.finish()
+    try:
+        handler._send(status, body)
+    except OSError:
+        with contextlib.suppress(Exception):
+            _LOG.debug("http_error_boundary_write_failed")
+    return True
 
 
 def _error_log_max_chars() -> int:
@@ -93,6 +163,14 @@ def handle_post_exception(handler: Any, host: Any, exc: Exception) -> None:
         return
     if isinstance(exc, TransportControlError):
         handler._reject(400, "invalid_request", "invalid transport controls")
+        return
+    if isinstance(exc, ResidentRequestError) and (
+        is_resident_http_boundary_enabled() or _is_resident_capacity_error(exc)
+    ):
+        cur = getattr(handler, "_current_lease", None)
+        lease = cur() if callable(cur) else None
+        log_fn = getattr(host, "_log", None)
+        handle_resident_json_request_error(handler, lease, exc, log_fn)
         return
     if not isinstance(exc, ValueError):
         raise exc

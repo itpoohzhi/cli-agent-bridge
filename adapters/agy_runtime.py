@@ -402,10 +402,9 @@ class AgyRuntime:
         """Возвращает golden-снимок `:9887` из кэша состояния и политики без I/O БД."""
         if draining:
             return {"ok": False, "draining": True, "active": self.active_count()}
-        active, st = self.active_count(), self.state
-        snap = self.config_resolver.snapshot()
-        path = getattr(snap, "dynamic_config_path", None)
-        enabled = path and evaluate_sqlite_reasoning_policy(config_path=path).enabled
+        from core.lossless_health import build_lossless_health_section
+        active, st, snap = self.active_count(), self.state, self.config_resolver.snapshot()
+        enabled = (p := getattr(snap, "dynamic_config_path", None)) and evaluate_sqlite_reasoning_policy(config_path=p).enabled
         with self._metrics_lock:
             opened, hits = self._sqlite_breaker_open, self._sqlite_drain_deadline_count
         return {
@@ -419,7 +418,7 @@ class AgyRuntime:
             "image_input_mode": "fallback" if snap.image_fallback_enabled else "off", "lossless_timeouts": {"max_s": snap.ext_max_timeout_s},
             "stream_deadlines": {"first_token_s": snap.first_token_timeout_s, "idle_s": snap.ext_idle_timeout_s, "safety_cap_s": snap.ext_max_timeout_s},
             "sqlite_breaker_state": "open" if opened else "closed", "sqlite_divergence_count": 0, "sqlite_drain_deadline_count": hits,
-            "sqlite_reasoning_mode": "off" if not enabled else "breaker_open" if opened else "live",
+            "sqlite_reasoning_mode": "off" if not enabled else "breaker_open" if opened else "live", "lossless": build_lossless_health_section(snap),
         }  # fmt: skip
 
     def shutdown(self) -> None:

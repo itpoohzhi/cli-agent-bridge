@@ -1,4 +1,4 @@
-"""Pure agent-agnostic context overflow errors with metadata-only loss receipts."""
+"""Агент-агностические ошибки переполнения контекста с metadata-only квитанциями."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from typing import Final, cast
 
 from core.lossless_contracts import LossReceipt, build_loss_receipt
+from core.resident_capacity_envelope import CapacityEnvelope
 from core.resident_identity import ResidentRequestError
 
 OVERFLOW_HTTP_STATUS: Final[int] = 413
@@ -29,12 +30,29 @@ _MAX_INPUT_LENGTH_RE: Final[re.Pattern[str]] = re.compile(
 )
 _MAX_DETAIL_CHARS: Final[int] = 500
 _CORE_ERROR_KEYS: Final[frozenset[str]] = frozenset(
-    {"type", "code", "message", "x_bridge_loss", "detail"}
+    {"type", "code", "message", "x_bridge_loss", "detail", "capacity"}
 )
 
 
+class ResidentCapacityRequestError(ResidentRequestError):
+    """Отказ 413 resident-контура с прикреплённым wire-телом `error.capacity/v1`."""
+
+    wire_body: Mapping[str, object]
+
+    def __init__(
+        self,
+        *,
+        http_status: int,
+        code: str,
+        message: str,
+        wire_body: Mapping[str, object],
+    ) -> None:
+        super().__init__(http_status=http_status, code=code, message=message)
+        object.__setattr__(self, "wire_body", wire_body)
+
+
 def is_context_overflow_text(text: str) -> bool:
-    """True when an upstream error text signals input/context length overflow."""
+    """Возвращает True, если текст ошибки сигнализирует о переполнении контекста."""
     lower = text.lower()
     if any(marker in lower for marker in CONTEXT_OVERFLOW_MARKERS):
         return True
@@ -47,6 +65,7 @@ def build_context_overflow_from_receipt(
     detail: str = "",
     redact_fn: Callable[[str], str] | None = None,
     extra_error_fields: Mapping[str, object] | None = None,
+    capacity: CapacityEnvelope | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Собирает каноническую ошибку с очищенной деталью и готовой квитанцией."""
     safe_detail = (redact_fn(detail) if redact_fn is not None else detail)[
@@ -68,6 +87,8 @@ def build_context_overflow_from_receipt(
     )
     if safe_detail:
         error["detail"] = safe_detail
+    if capacity is not None:
+        error["capacity"] = capacity.to_wire_dict()
     return receipt.http_status, {"error": error}
 
 
@@ -79,6 +100,7 @@ def build_context_overflow_wire(
     digest_mode: str = "omitted",
     redact_fn: Callable[[str], str] | None = None,
     extra_error_fields: Mapping[str, object] | None = None,
+    capacity: CapacityEnvelope | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Формирует отказ 413 без усечения и без включения исходного промпта."""
     receipt = build_loss_receipt(
@@ -96,6 +118,7 @@ def build_context_overflow_wire(
         detail=detail,
         redact_fn=redact_fn,
         extra_error_fields=extra_error_fields,
+        capacity=capacity,
     )
 
 
@@ -105,6 +128,7 @@ def build_context_overflow_request_error(
     prompt_raw: bytes,
     reason: str,
     digest_mode: str = "omitted",
+    capacity: CapacityEnvelope | None = None,
 ) -> ResidentRequestError:
     """Единый эмиттер 413-отказа resident-контура (RATCHET-CTX-OVERFLOW-001).
 
@@ -113,11 +137,47 @@ def build_context_overflow_request_error(
     и никогда не содержит текст промпта.
     """
     http_status, wire = build_context_overflow_wire(
-        detail=detail, prompt_raw=prompt_raw, reason=reason, digest_mode=digest_mode,
+        detail=detail,
+        prompt_raw=prompt_raw,
+        reason=reason,
+        digest_mode=digest_mode,
+        capacity=capacity,
     )
     error = cast("Mapping[str, object]", wire["error"])
+    if capacity is not None:
+        return ResidentCapacityRequestError(
+            http_status=http_status,
+            code=str(error["code"]),
+            message=str(error["message"]),
+            wire_body=wire,
+        )
     return ResidentRequestError(
         http_status=http_status,
         code=str(error["code"]),
         message=str(error["message"]),
+    )
+
+
+def build_wire_capacity_request_error(
+    *,
+    capacity: CapacityEnvelope,
+    detail: str,
+    prompt_raw: bytes,
+    reason: str,
+    digest_mode: str = "omitted",
+) -> ResidentCapacityRequestError:
+    """Собирает 413-отказ с wire-ёмкостью `error.capacity/v1` и `x_bridge_loss`."""
+    http_status, wire = build_context_overflow_wire(
+        detail=detail,
+        prompt_raw=prompt_raw,
+        reason=reason,
+        digest_mode=digest_mode,
+        capacity=capacity,
+    )
+    error = cast("Mapping[str, object]", wire["error"])
+    return ResidentCapacityRequestError(
+        http_status=http_status,
+        code=str(error["code"]),
+        message=str(error["message"]),
+        wire_body=wire,
     )

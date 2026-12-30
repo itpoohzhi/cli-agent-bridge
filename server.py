@@ -223,6 +223,8 @@ from core.sizing_snapshot import get_default_store, resolve_attempt_sizing as re
 from core import zero_canon_http as _zc_http  # noqa: E402
 from core import zc_http_barrier as _zc_barrier  # noqa: E402
 from core.stdio_resident import codex_attestation_wire as _zc_wire  # noqa: E402
+from core.http_error_boundary import handle_resident_json_request_error  # noqa: E402
+from core.resident_identity import ResidentRequestError  # noqa: E402
 from core.stdio_resident.turn_error_sse import ResidentTurnError  # noqa: E402
 from core.http_usage import (  # noqa: E402
     SseUsageMeta,
@@ -7029,6 +7031,10 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             from core.resident_failover import handle_json_resident_error
             handle_json_resident_error(self, lease, exc, _log)
             return
+        except ResidentRequestError as exc:
+            if handle_resident_json_request_error(self, lease, exc, _log):
+                return
+            raise
         if out.get("state") == "client_gone":
             lease.record_discard("client_disconnected")
             return
@@ -7047,8 +7053,6 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             return
         self._telemetry_usage(out.get("usage") or {})
         wire_usage = nonstream_wire_usage(out, _wire_usage)
-        # content и arguments вызовов сериализуются отдельно и вставляются на место меток: большой текст
-        # не проходит через дополнительный dict -> dumps -> encode (RW-012).
         marker = "@@content-" + uuid.uuid4().hex + "@@"
         message: dict = {"role": "assistant", "content": marker}
         finish = "stop"
@@ -7088,8 +7092,6 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             head, rest = rest.split(json.dumps(mark), 1)
             segments.append(head.encode("utf-8"))
         segments.append(rest.encode("utf-8"))
-        # Content-Length считается проходом по срезам, тело пишется вторым проходом: целиком
-        # экранированная копия текста (до MAX_TURN_TEXT_BYTES) в памяти не строится.
         total = sum(len(seg) for seg in segments) + 2 * len(values)
         for value in values:
             for piece in _text_slices(value):
@@ -7264,12 +7266,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                 return write_live(kind, text)
 
         def write_live(kind: str, text: str) -> bool:
-            # AD-002/AD-003: честная живая доставка — content/reasoning_content уходят прямо
-            # отсюда, по мере готовности (с коалесацией ~40мс на стороне _execute), а не одним
-            # куском после полного хода. Разрыв соединения здесь — тот же сигнал, что у keepalive.
-            # RW-009: пишем с коротким таймаутом (не 300с socket-таймаута соединения) — клиент,
-            # который не читает SSE (окно забито), не держит T/L всю длину connection timeout;
-            # TimeoutError/socket.timeout — подвид OSError, _emit его уже превращает в False.
+            # AD-002/AD-003/RW-009: живая доставка с коротким таймаутом LIVE_WRITE_TIMEOUT_S.
             field = "content" if kind == "content" else "reasoning_content"
             live_guard = content_live_guard if kind == "content" else reasoning_live_guard
             ok = True
@@ -7312,8 +7309,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             try:
                 out = self._dispatch(ctx, keepalive, sse_writer)
             finally:
-                # Возврат адаптера закрывает sink под тем же lock, что и записи.
-                # Даже consumer, переживший join(5), больше не может дописать кадр.
+                # Закрываем sink под sse_lock: переживший join(5) consumer не допишет кадр.
                 with sse_lock:
                     sink_closed.set()
         except Exception as exc:  # noqa: BLE001 - RW-211: клиенту нужен конверт, а не сырой сбой
@@ -7323,6 +7319,9 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             maybe_raise_sse_precommit_refusal(self, lease, exc, live_sent[0])
             from core.stdio_resident.sse_error_bridge import SseErrorContext, handle_sse_stream_exception
             if handle_sse_stream_exception(exc, live_sent[0], SseErrorContext(self, lease, emit, stream_error_frame, _log)):
+                return
+            if isinstance(exc, ResidentRequestError) and live_sent[0] == 0 and not getattr(self, "_headers_already_sent", False) and handle_resident_json_request_error(self, lease, exc, _log):
+                gate.failed_closed = True
                 return
             if gate.handle_pre_stream_error(exc, lease, log_fn=_log):
                 return
