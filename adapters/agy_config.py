@@ -24,14 +24,16 @@ from core.agy_dynamic_config_path import (
 from core.backend_adapter import is_bridge_secret_name
 from core.lossless_chunk_framing import is_chunk_framing_enabled
 from core.lossless_contracts import LosslessLimits, resolve_lossless_limits
+from core.lossless_delivery_capacity import resolve_limit_source
 
 __all__ = [
-    "AGY_DYNAMIC_CONFIG_ENV", "P12_DYNAMIC_FLAGS_ENV", "AgyConfigCategory",
-    "classify_agy_identifier", "AgyConfigSnapshot", "LosslessRuntimeConfig",
-    "ReloadOutcome", "AgyConfigResolver",
+    "AGY_DYNAMIC_CONFIG_ENV", "P12_DYNAMIC_FLAGS_ENV", "FLAG_LAZY_RELOAD",
+    "AgyConfigCategory", "classify_agy_identifier", "AgyConfigSnapshot",
+    "LosslessRuntimeConfig", "ReloadOutcome", "AgyConfigResolver",
 ]
 
 P12_DYNAMIC_FLAGS_ENV: Final[str] = "BRIDGE_DYNAMIC_FLAGS_PATH"
+FLAG_LAZY_RELOAD: Final[str] = "BRIDGE_AGY_LAZY_RELOAD_ENABLED"
 _SECRET_MARKERS: Final[tuple[str, ...]] = ("KEY", "TOKEN", "SECRET", "AUTH_COOKIE")
 _RELOADABLE_EXACT: Final[frozenset[str]] = frozenset(
     {"AGY_ZERO_CANON_ENABLED", "AGY_MAX_TOOL_CALLS", "AGY_BRIDGE_MAX_PROMPT_BYTES_CAP"}
@@ -278,14 +280,41 @@ def _resolve_lossless(
     )
 
 
+_StatSig = tuple[int, int] | None
+
+
+def _file_sig(path: Path | None) -> _StatSig:
+    """Возвращает `(st_mtime_ns, st_size)` файла или `None` при отсутствии/`OSError`."""
+    if path is None:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _shadowed_keys_for(
+    env: Mapping[str, str], agy_data: Mapping[str, object] | None
+) -> tuple[str, ...]:
+    """Возвращает ключи файла, затенённые startup env (SSOT capacity)."""
+    _, shadowed = resolve_limit_source(env, agy_data)
+    return ("lossless_max_chunks",) if shadowed else ()
+
+
 class AgyConfigResolver:
     """Потокобезопасный держатель ревизируемого `AgyConfigSnapshot` адаптера `agy`."""
     _startup_env: dict[str, str]
     _dynamic_config_path: Path
     _p12_flags_path: Path | None
     _lock: threading.Lock
+    _stat_lock: threading.Lock
     _snapshot: AgyConfigSnapshot
     _defaults: AgyConfigSnapshot
+    _lazy_reload_enabled: bool
+    _last_stat_sig: tuple[tuple[int, int] | None, tuple[int, int] | None]
+    _shadowed_keys: tuple[str, ...]
+    _last_agy_data: dict[str, object] | None
 
     def __init__(self, release_root: Path, env: Mapping[str, str] | None = None) -> None:
         """Строит снимок ревизии 1 из startup env + валидных AGY/P12 файлов, иначе defaults."""
@@ -294,25 +323,41 @@ class AgyConfigResolver:
         self._dynamic_config_path = resolve_agy_dynamic_config_path(release_root, self._startup_env)
         self._p12_flags_path = _resolve_p12_path(self._startup_env)
         self._lock = threading.Lock()
+        self._stat_lock = threading.Lock()
+        self._lazy_reload_enabled = (
+            self._startup_env.get(FLAG_LAZY_RELOAD, "").strip().lower() in _TRUE_VALUES
+        )
+        self._last_stat_sig = self._current_stat_sig()
+        self._shadowed_keys = ()
+        self._last_agy_data = None
         resident_cfg = load_agy_resident_config(self._startup_env)
         self._defaults = defaults = AgyConfigSnapshot(
             revision=1, dynamic_config_path=self._dynamic_config_path,
             p12_flags_path=self._p12_flags_path, resident=resident_cfg,
         )
+        self._snapshot = self._init_snapshot(defaults, resident_cfg)
+
+    def _init_snapshot(
+        self, defaults: AgyConfigSnapshot, resident_cfg: AgyResidentConfig
+    ) -> AgyConfigSnapshot:
+        """Читает начальные AGY/P12 файлы с откатом на env-only и затем defaults."""
         try:
             agy_data, p12_data = self._read_domain_files()
-            self._snapshot = self._compose_snapshot(
-                1, agy_data, p12_data, base=defaults, resident=resident_cfg
-            )
+            snap = self._compose_snapshot(1, agy_data, p12_data, base=defaults, resident=resident_cfg)
+            self._last_agy_data = agy_data
+            self._shadowed_keys = _shadowed_keys_for(self._startup_env, agy_data)
+            return snap
         except ValueError:
             try:
                 # Битый AGY/P12 JSON: env-only резолв без файлов, чтобы не терять
                 # startup-override владельца (прежний путь `defaults` опускал их).
-                self._snapshot = self._compose_snapshot(
-                    1, None, None, base=defaults, resident=resident_cfg
-                )
+                return self._compose_snapshot(1, None, None, base=defaults, resident=resident_cfg)
             except ValueError:
-                self._snapshot = defaults
+                return defaults
+
+    def _current_stat_sig(self) -> tuple[_StatSig, _StatSig]:
+        """Дешёвая stat-сигнатура AGY и P12 конфигов без открытия файлов."""
+        return (_file_sig(self._dynamic_config_path), _file_sig(self._p12_flags_path))
 
     def _compose_snapshot(
         self, revision: int, agy_data: Mapping[str, object] | None,
@@ -340,21 +385,47 @@ class AgyConfigResolver:
 
     def snapshot(self) -> AgyConfigSnapshot:
         """O(1) потокобезопасное чтение текущего неизменяемого снимка."""
+        if self._lazy_reload_enabled and self._current_stat_sig() != self._last_stat_sig:
+            with self._stat_lock:
+                sig = self._current_stat_sig()
+                if sig != self._last_stat_sig:
+                    self.reload()
+                    self._last_stat_sig = sig
         return self._snapshot
 
     def reload(self) -> ReloadOutcome:
         """Перечитывает AGY/P12 файлы раздельно; при ошибке сохраняет прошлую revision."""
         with self._lock:
             current = self._snapshot
+            sig = self._current_stat_sig()
             try:
                 agy_data, p12_data = self._read_domain_files()
-                self._snapshot = self._compose_snapshot(
+                next_snap = self._compose_snapshot(
                     current.revision + 1, agy_data, p12_data,
                     base=self._defaults, resident=current.resident,
                 )
             except ValueError as exc:
+                self._last_stat_sig = sig
                 return ReloadOutcome(ok=False, revision=current.revision, kept_previous=True, error=str(exc))
-            return ReloadOutcome(ok=True, revision=self._snapshot.revision)
+            self._snapshot = next_snap
+            self._last_agy_data = agy_data
+            self._shadowed_keys = _shadowed_keys_for(self._startup_env, agy_data)
+            self._last_stat_sig = sig
+            return ReloadOutcome(ok=True, revision=next_snap.revision)
+
+    def limit_source_report(self) -> dict[str, object]:
+        """Возвращает источник `max_chunks` и признак затенения файла startup env."""
+        _ = self.snapshot()
+        with self._lock:
+            snap = self._snapshot
+            agy_data = self._last_agy_data
+        src, shadowed = resolve_limit_source(self._startup_env, agy_data)
+        return {
+            "max_chunks": snap.lossless.max_chunks,
+            "revision": snap.revision,
+            "source": src,
+            "shadowed": shadowed,
+        }
 
     def scrubbed_child_env(self, base_env: Mapping[str, str]) -> dict[str, str]:
         """Возвращает копию `base_env` строго без ключей моста (THREAT-002)."""

@@ -1,5 +1,7 @@
 """Fail-closed recovery of complete JSON tool calls at EOF."""
 
+from __future__ import annotations
+
 import json
 import math
 import os
@@ -9,7 +11,8 @@ from typing import Final, Never, cast
 
 FLAG_KEY: Final[str] = "BRIDGE_TOOL_EOF_MULTI_RECOVERY_ENABLED"
 _WHITESPACE: Final[str] = " \t\r\n"
-_TRUE_VALUES: Final = frozenset({"1", "true", "yes", "on"})
+_TRUE_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_ALLOWED_ENVELOPE_KEYS: Final[frozenset[str]] = frozenset({"name", "arguments", "id"})
 
 
 def is_eof_multi_recovery_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -38,7 +41,7 @@ def _reject_non_finite_float(raw: str) -> float:
     return value
 
 
-_DECODER: Final = json.JSONDecoder(
+_DECODER: Final[json.JSONDecoder] = json.JSONDecoder(
     strict=True,
     object_pairs_hook=_reject_dup,
     parse_constant=_reject_const,
@@ -52,16 +55,63 @@ def _skip_space(raw: str, pos: int) -> int:
     return pos
 
 
+def _has_path_chars(value: str) -> bool:
+    return "/" in value or "\\" in value or ".." in value or value == "."
+
+
+def _valid_name(value: object, tool_names: AbstractSet[str] | None) -> bool:
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    if not stripped or _has_path_chars(stripped):
+        return False
+    return tool_names is None or stripped in tool_names
+
+
+def _valid_id(call: dict[str, object]) -> bool:
+    if "id" not in call:
+        return True
+    call_id = call["id"]
+    if not isinstance(call_id, str):
+        return False
+    stripped = call_id.strip()
+    return bool(stripped) and not _has_path_chars(stripped)
+
+
 def _valid_call(value: object, tool_names: AbstractSet[str] | None) -> bool:
     if not isinstance(value, dict):
         return False
     call = cast(dict[str, object], value)
-    name = call.get("name")
-    if not isinstance(name, str) or not name.strip():
+    if not set(call.keys()).issubset(_ALLOWED_ENVELOPE_KEYS):
         return False
-    if not isinstance(call.get("arguments"), dict):
+    if not _valid_name(call.get("name"), tool_names):
         return False
-    return tool_names is None or name.strip() in tool_names
+    if not _valid_id(call):
+        return False
+    return isinstance(call.get("arguments"), dict)
+
+
+def _can_attempt_recovery(
+    raw: str, open_tag: str, close_tag: str, *, enabled: bool, max_blocks: int
+) -> int | None:
+    if not enabled or max_blocks < 1 or not open_tag or close_tag in raw:
+        return None
+    start = _skip_space(raw, 0)
+    return start if raw.startswith(open_tag, start) else None
+
+
+def _decode_next_block(
+    raw: str, pos: int, tool_names: AbstractSet[str] | None
+) -> tuple[str, int] | None:
+    if pos >= len(raw) or raw[pos] != "{":
+        return None
+    try:
+        value, end_pos = _DECODER.raw_decode(raw, pos)
+    except (ValueError, RecursionError):
+        return None
+    if not _valid_call(value, tool_names):
+        return None
+    return raw[pos:end_pos], _skip_space(raw, end_pos)
 
 
 def recover_eof_multi_tool_blocks(
@@ -77,10 +127,10 @@ def recover_eof_multi_tool_blocks(
 
     Intentionally conservative: any ``close_tag`` fails closed, even inside a JSON string.
     """
-    if not enabled or max_blocks < 1 or not open_tag:
-        return None
-    start = _skip_space(raw, 0)
-    if not raw.startswith(open_tag, start) or close_tag in raw:
+    start = _can_attempt_recovery(
+        raw, open_tag, close_tag, enabled=enabled, max_blocks=max_blocks
+    )
+    if start is None:
         return None
     blocks: list[str] = []
     pos = start
@@ -89,16 +139,9 @@ def recover_eof_multi_tool_blocks(
             return None
         if raw.startswith(open_tag, pos):
             pos = _skip_space(raw, pos + len(open_tag))
-        elif not blocks:
+        decoded = _decode_next_block(raw, pos, tool_names)
+        if decoded is None:
             return None
-        if pos >= len(raw) or raw[pos] != "{":
-            return None
-        try:
-            value, end_pos = _DECODER.raw_decode(raw, pos)
-        except (ValueError, RecursionError):
-            return None
-        if not _valid_call(value, tool_names):
-            return None
-        blocks.append(raw[pos:end_pos])
-        pos = _skip_space(raw, end_pos)
+        block, pos = decoded
+        blocks.append(block)
     return tuple(blocks) if blocks else None

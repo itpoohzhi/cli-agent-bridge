@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
-from collections.abc import Mapping, Sequence
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Final, cast
 
@@ -17,6 +21,9 @@ from core.agy_flag_config import (
 
 AGY_NATIVE_TOOL_EARLY_STOP_FLAG: Final[str] = "AGY_NATIVE_TOOL_EARLY_STOP_ENABLED"
 NATIVE_TOOL_EARLY_STOP_ERR: Final[str] = "native_tool_early_stop"
+DEFAULT_EARLY_STOP_MAX_ATTEMPTS: Final[int] = 2
+DEFAULT_RETIRED_EPOCH_CAPACITY: Final[int] = 4096
+DEFAULT_RETIRED_EPOCH_TTL_S: Final[float] = 600.0
 _MAX_CONFIG_BYTES: Final[int] = 1_048_576
 _READ_CHUNK_BYTES: Final[int] = 65_536
 
@@ -146,8 +153,107 @@ def ctx_is_zero_canon(ctx: object) -> bool:
     return is_zero_canon_turn(ctx)
 
 
+class EpochEarlyStopLatch:
+    """Thread-safe per-epoch terminal latch with bounded LRU+TTL retired index."""
+
+    def __init__(
+        self,
+        max_attempts: int = DEFAULT_EARLY_STOP_MAX_ATTEMPTS,
+        retired_capacity: int = DEFAULT_RETIRED_EPOCH_CAPACITY,
+        retired_ttl_s: float = DEFAULT_RETIRED_EPOCH_TTL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if isinstance(max_attempts, bool) or max_attempts < 1:
+            raise ValueError("max_attempts must be >= 1")
+        if isinstance(retired_capacity, bool) or retired_capacity < 0:
+            raise ValueError("retired_capacity must be >= 0")
+        if retired_ttl_s < 0.0 or math.isnan(retired_ttl_s):
+            raise ValueError("retired_ttl_s must be >= 0")
+        self._max_attempts = max_attempts
+        self._retired_capacity = retired_capacity
+        self._retired_ttl_s = retired_ttl_s
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._active: dict[str, int] = {}
+        self._retired: OrderedDict[str, float] = OrderedDict()
+        self._earliest_retired_at: float | None = None
+
+    def _is_expired(self, now: float, retired_at: float) -> bool:
+        return (now - retired_at) >= self._retired_ttl_s
+
+    def _prune_expired_locked(self, now: float) -> None:
+        if not self._retired:
+            self._earliest_retired_at = None
+            return
+        if self._earliest_retired_at is not None and not self._is_expired(
+            now, self._earliest_retired_at
+        ):
+            return
+        expired = [k for k, ts in self._retired.items() if self._is_expired(now, ts)]
+        for key in expired:
+            del self._retired[key]
+        self._earliest_retired_at = min(self._retired.values(), default=None)
+
+    def _check_retired_locked(self, epoch_key: str, now: float) -> bool:
+        retired_at = self._retired.get(epoch_key)
+        if retired_at is None:
+            return False
+        if self._is_expired(now, retired_at):
+            del self._retired[epoch_key]
+            return False
+        self._retired.move_to_end(epoch_key)
+        return True
+
+    def record_early_stop(self, epoch_key: str) -> bool:
+        """Increment early-stop counter; return True once terminal latch triggers."""
+        with self._lock:
+            if self._check_retired_locked(epoch_key, self._clock()):
+                return True
+            count = self._active.get(epoch_key, 0) + 1
+            self._active[epoch_key] = count
+            return count >= self._max_attempts
+
+    def is_latched(self, epoch_key: str) -> bool:
+        """Return True if epoch_key is terminally latched (active or unexpired retired)."""
+        with self._lock:
+            if self._active.get(epoch_key, 0) >= self._max_attempts:
+                return True
+            return self._check_retired_locked(epoch_key, self._clock())
+
+    def retire_epoch(self, epoch_key: str) -> None:
+        """Move epoch_key from active tracking into the bounded retired index."""
+        with self._lock:
+            self._active.pop(epoch_key, None)
+            now = self._clock()
+            self._prune_expired_locked(now)
+            if self._retired_capacity == 0 or self._retired_ttl_s == 0.0:
+                self._retired.pop(epoch_key, None)
+                return
+            self._retired[epoch_key] = now
+            self._retired.move_to_end(epoch_key)
+            if self._earliest_retired_at is None or now < self._earliest_retired_at:
+                self._earliest_retired_at = now
+            while len(self._retired) > self._retired_capacity:
+                self._retired.popitem(last=False)
+
+    def active_count(self) -> int:
+        """Return the number of currently active tracked epochs."""
+        with self._lock:
+            return len(self._active)
+
+    def retired_count(self) -> int:
+        """Return the number of unexpired retired epochs in the bounded index."""
+        with self._lock:
+            self._prune_expired_locked(self._clock())
+            return len(self._retired)
+
+
 __all__ = (
     "AGY_NATIVE_TOOL_EARLY_STOP_FLAG",
+    "DEFAULT_EARLY_STOP_MAX_ATTEMPTS",
+    "DEFAULT_RETIRED_EPOCH_CAPACITY",
+    "DEFAULT_RETIRED_EPOCH_TTL_S",
+    "EpochEarlyStopLatch",
     "NATIVE_TOOL_EARLY_STOP_ERR",
     "ctx_has_attachments",
     "ctx_is_zero_canon",
