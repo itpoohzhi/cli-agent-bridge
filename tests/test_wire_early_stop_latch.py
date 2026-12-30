@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -454,6 +453,8 @@ def test_execute_on_slot_records_latch_and_retires_on_early_stop(
     assert res.error_kind == NATIVE_TOOL_EARLY_STOP_ERR
     assert pool._early_stop_latch.retired_count() == 1
     assert pool._early_stop_latch.active_count() == 0
+    assert pool._early_stop_latch.is_latched(f"{canonical}:{slot.epoch}") is True
+    assert pool._early_stop_latch.is_latched(f"{canonical}:{slot.epoch + 1}") is False
     assert retired == [slot]
     assert "early_stop_latch_recorded" in caplog.text
     assert f"epoch_key={canonical}:{slot.epoch}" in caplog.text
@@ -502,6 +503,8 @@ def test_execute_on_slot_records_latch_on_poisoned_lane_early_stop(
     assert res.error_kind == NATIVE_TOOL_EARLY_STOP_ERR
     assert pool._early_stop_latch.retired_count() == 1
     assert pool._early_stop_latch.active_count() == 0
+    assert pool._early_stop_latch.is_latched(f"{canonical}:{slot.epoch}") is True
+    assert pool._early_stop_latch.is_latched(f"{canonical}:{slot.epoch + 1}") is False
     assert retired == [slot]
     assert "early_stop_latch_recorded" in caplog.text
     assert f"epoch_key={canonical}:{slot.epoch}" in caplog.text
@@ -545,12 +548,35 @@ def test_execute_on_slot_healthy_turn_does_not_latch_or_retire(
     assert retired == []
 
 
-def test_finish_teardown_does_not_touch_early_stop_latch() -> None:
-    source = inspect.getsource(ResidentAgyPool._finish_teardown)
-    assert "_early_stop_latch" not in source
-    assert "early_stop_latch" not in source
-    assert "retire_epoch" not in source
-    assert "record_early_stop" not in source
+def test_finish_teardown_does_not_touch_early_stop_latch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = _make_pool(tmp_path, enabled=True)
+    canonical = "acct-1:gemini-4:high"
+    slot = _make_slot(tmp_path, canonical=canonical, epoch=3)
+    slot.teardown_started = True
+    slot.retired = True
+    slot.reap_released = False
+    pool._reaping_count = 1
+    key = slot_epoch_key(canonical, slot.epoch)
+    assert pool._early_stop_latch.record_early_stop(key) is False
+    assert pool._early_stop_latch.active_count() == 1
+    assert pool._early_stop_latch.retired_count() == 0
+    assert pool._early_stop_latch.is_latched(key) is False
+
+    def _fake_reap_slot(target: Any, *, ownership_ok: bool) -> Any:
+        assert ownership_ok is True
+        target.on_complete(True)
+        return SimpleNamespace(emit_lock_acquired=True, can_remove_home=True)
+
+    monkeypatch.setattr(agy_stream_driver, "reap_slot", _fake_reap_slot)
+    assert pool._finish_teardown(slot) is True
+    assert slot.reap_released is True
+    assert pool._reaping_count == 0
+    assert pool._early_stop_latch.active_count() == 1
+    assert pool._early_stop_latch.retired_count() == 0
+    assert pool._early_stop_latch.is_latched(key) is False
 
 
 def test_agy_stream_driver_line_cap() -> None:

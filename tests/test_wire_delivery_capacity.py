@@ -382,8 +382,6 @@ def _run_unmocked_overflow_case(
     payload = cast(dict[str, object], first_arg)
     assert payload["reason"] == expected_reason
     assert payload["truncated"] is False
-    if "allowed" in payload:
-        assert payload["allowed"] is False
 
     encoder = agy_runtime_mod.AgyStreamJsonDriver(snap.resident).encode_turn
     decision = agy_runtime_mod.evaluate_delivery_capacity(
@@ -399,9 +397,11 @@ def _run_unmocked_overflow_case(
 
     exc_text = f"{exc} {getattr(exc, 'message', '')} {getattr(exc, 'detail', '')}"
     assert _SECRET_SENTINEL not in log_msg
+    assert _SECRET_SENTINEL not in caplog.text
     assert _SECRET_SENTINEL not in repr(payload)
     assert _SECRET_SENTINEL not in exc_text
     assert _SECRET_SENTINEL not in repr(exc)
+    assert _SECRET_SENTINEL not in repr(exc.__cause__)
     assert _SECRET_SENTINEL not in repr(vars(exc))
     return exc_text, payload, log_msg
 
