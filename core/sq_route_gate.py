@@ -275,7 +275,10 @@ def sq_disabled_quota_allowed(route: PostRoute, transport: str | None) -> bool:
         return True
     if (rem := _safe_cache_remaining(getattr(route.host, "_QUOTA_CB_CACHE", None), f"{route.model_id}@{transport}")) > 0.0:
         ra = max(MIN_RETRY_AFTER_S, math.ceil(rem))
-        logging.getLogger(__name__).warning("model_penalized: model=%s transport=%s retry_after=%s", route.model_id, transport, ra)
+        from core.refusal_log import format_gate_refusal_fields
+        fields = format_gate_refusal_fields(state="QUOTA_HOLD", backend=getattr(route, "model", {}).get("backend") if isinstance(getattr(route, "model", None), Mapping) else None,
+            model=route.model_id, request_id=getattr(getattr(route, "handler", None), "_request_id", None) or getattr(getattr(route, "ingress", None), "request_id", None))
+        logging.getLogger(__name__).warning("model_penalized: %s transport=%s retry_after=%s", fields, transport, ra)
         return _reject_quarantined(route, f"Model '{route.model_id}' temporarily penalized; retry after {ra}s", ra)
     return True
 

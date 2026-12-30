@@ -5171,7 +5171,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
         return self._effective_idle_timeout_s()
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        _log("http " + (fmt % args))
+        _log("http " + (fmt % args if args else fmt))
 
     def _client_tag(self) -> str:
         return f"{self.client_address[0]}:{self.client_address[1]}"

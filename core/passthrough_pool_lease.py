@@ -159,19 +159,19 @@ def _validate_egress_profile(
 
 
 def _record_lease_telemetry(exchange: Any, lease: LeaseAcquisition) -> None:
-    handler = getattr(getattr(exchange, "sink", None), "_handler", None)
-    meta_fn = getattr(handler, "_telemetry_meta", None)
-    if not callable(meta_fn):
-        return
+    meta_fn = getattr(getattr(getattr(exchange, "sink", None), "_handler", None), "_telemetry_meta", None)
     slot_label = (lease.account_id or lease.slot_id or "").strip()
-    secret = lease.secret_value if isinstance(lease.secret_value, str) else ""
-    is_secret = bool(secret) and slot_label in (secret, secret.strip())
-    if not slot_label or is_secret or slot_label.lower().startswith(_SECRET_PREFIXES):
-        return
-    try:
-        meta_fn(account_id=slot_label)
-    except Exception as exc:
-        _LOG.debug("[pool-lease] telemetry meta hook failed: %s", type(exc).__name__)
+    is_secret = isinstance(secret := lease.secret_value, str) and slot_label in (secret, secret.strip())
+    if callable(meta_fn) and slot_label and not (is_secret or "@" in slot_label or slot_label.lower().startswith(_SECRET_PREFIXES)):
+        try:
+            meta_fn(account_id=slot_label)
+        except Exception as exc:
+            _LOG.debug("[pool-lease] telemetry meta hook failed: %s", type(exc).__name__)
+
+
+def lease_slot_ref(lease: LeaseAcquisition) -> str:
+    from core.attempt_attribution import make_slot_ref
+    return make_slot_ref((lease.account_id or lease.slot_id or "").strip(), trusted_owner=True)
 
 
 def _cache_series_session_id(adapter: Any, exchange: Any, headers: Mapping[str, Any]) -> str | None:
