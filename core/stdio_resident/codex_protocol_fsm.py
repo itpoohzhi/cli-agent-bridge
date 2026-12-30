@@ -8,7 +8,7 @@ from enum import Enum
 from typing import TypeAlias, cast
 from core import exec_profile_codex_wire as codex_wire
 from core.context_overflow_wire import OVERFLOW_ERROR_CODE, is_context_overflow_text
-from core.stdio_resident import codex_commentary_policy as ccp, codex_reasoning_summary as crs, codex_service_tier as cst, codex_system_policy as csp, rate_limit_env as rle, retry_strategy as rs, sampling_guard as sg
+from core.stdio_resident import codex_commentary_policy as ccp, codex_mcp_wire as cmw, codex_reasoning_summary as crs, codex_service_tier as cst, codex_system_policy as csp, rate_limit_env as rle, retry_strategy as rs, sampling_guard as sg
 
 JsonMap: TypeAlias = Mapping[str, object]
 
@@ -320,7 +320,7 @@ def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap) -> Transiti
         return _on_turn_started(s, p)
     if method == "turn/completed":
         return _on_turn_completed(s, p)
-    if s.suppress_tools and not s.zero_canon and sg.is_forbidden_native_tool_event(method, p, suppress_tools=s.suppress_tools):
+    if s.suppress_tools and not s.zero_canon and (sg.is_forbidden_native_tool_event(method, p, suppress_tools=s.suppress_tools) or cmw.is_forbidden_elicitation_method(method)):
         if s.phase is not ProtocolPhase.TURN_ACTIVE or s.thread_id is None or s.turn_id is None or p.get("threadId") != s.thread_id or p.get("turnId") not in (None, s.turn_id):
             return s, ()
         return s, (ProtocolEffect(EffectKind.EMIT_PROGRESS, {"kind": "suppressed_native_tool_blocked", "blocked_method": method, "blocked_native_tool": True, "thread_id": s.thread_id, "turn_id": s.turn_id}),)

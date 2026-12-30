@@ -141,8 +141,8 @@ class _McpHandler(BaseHTTPRequestHandler):
                 self._write(s) if b is None else self._json(s, b)
                 return
             resp = sess.handle_rpc_request(payload)
-            if resp.captured_tool_call and self.owner.signal_captured(sess):
-                _ = self.owner.wait_for_release()
+            if resp.captured_tool_call and (rel := self.owner.signal_captured(sess)) is not None:
+                _ = rel.wait(timeout=self.owner.cancel_wait_s)
             self._write(resp.http_status) if resp.body is None else self._json(resp.http_status, cast(Mapping[str, object], resp.body))
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             # Client closed its loopback connection (e.g. after turn/cancel): not an error.
@@ -194,7 +194,9 @@ class McpLoopbackServer:
     def url(self) -> str: return f"http://127.0.0.1:{self._port}{self._auth_spec.capability_path}"
     @property
     def captured_event(self) -> threading.Event: return self._captured_event
-    def release_turn(self) -> None: self._release_event.set()
+    def release_turn(self) -> None:
+        with self._lock:
+            self._release_event.set()
     def release(self) -> None: self.release_turn()
     def wait_for_release(self) -> bool:
         """Wait for release signal up to cancel_wait_s."""
@@ -216,8 +218,8 @@ class McpLoopbackServer:
         return self
     def close(self) -> None:
         """Idempotently release barriers, shut down HTTP server, and join thread."""
-        self._release_event.set()
         with self._lock:
+            self._release_event.set()
             httpd, thread = self._httpd, self._thread
             self._httpd, self._thread = None, None
         if httpd is not None:
@@ -270,25 +272,24 @@ class McpLoopbackServer:
         if method == "tools/list":
             return (200, {"jsonrpc": "2.0", "id": pid, "result": {"tools": []}})
         return (200, {"jsonrpc": "2.0", "id": pid, "error": {"code": -32601, "message": "method not found"}})
-    def signal_captured(self, sess: McpToolCaptureSession) -> bool:
-        """Wake the turn waiter only if sess is still bound (atomic with swap_session)."""
+    def signal_captured(self, sess: McpToolCaptureSession) -> threading.Event | None:
+        """Wake the turn waiter if sess is still bound; return that turn's own release event."""
         with self._lock:
-            if self.session is sess:
-                self._captured_event.set()
-                return True
-        return False
+            if self._active_capture is not sess:
+                return None
+            self._captured_event.set()
+            return self._release_event
     def swap_session(self, new_session: McpToolCaptureSession | None) -> None:
-        """Atomically replace (or clear) the bound session and close the previous turn."""
+        """Atomically unblock and close the previous turn, then bind (or clear) the session."""
         with self._lock:
             old = self._active_capture
+            self._release_event.set()
+            if old is not None and old is not new_session:
+                old.close_turn()
             self._active_capture = new_session
             if new_session is not None:
                 self._captured_event.clear()
-                self._release_event.clear()
-            else:
-                self._release_event.set()
-        if old is not None and old is not new_session:
-            old.close_turn()
+                self._release_event = threading.Event()
     def wait_inflight_zero(self, timeout_s: float) -> bool:
         """Wait until no HTTP handlers are in flight."""
         return self._inflight_zero.wait(timeout=max(0.0, timeout_s))

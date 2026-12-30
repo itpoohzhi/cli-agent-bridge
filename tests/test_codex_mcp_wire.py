@@ -172,10 +172,18 @@ def test_build_config_accepts_live_gateways(kind: str) -> None:
     assert wire.build_codex_mcp_server_config(_spec(gateway_kind=kind)) == EXPECTED_SERVERS
 
 
-def test_build_config_empty_allowlist_has_no_approval_overrides() -> None:
-    assert wire.build_codex_mcp_server_config(_spec(allowed_tool_names=frozenset())) == {
-        "bridge": {"url": URL, "http_headers": {"Authorization": f"Bearer {TOKEN}"}}
-    }
+def test_build_config_rejects_empty_allowlist() -> None:
+    assert wire.build_codex_mcp_server_config(_spec(allowed_tool_names=frozenset())) is None
+
+
+@pytest.mark.parametrize("name", ["*", "grep*", "", " \t"])
+def test_build_config_rejects_blank_or_wildcard_tool_names(name: str) -> None:
+    assert wire.build_codex_mcp_server_config(_spec(allowed_tool_names=frozenset({"grep", name}))) is None
+
+
+@pytest.mark.parametrize("url", ["https://evil.example/mcp", "http://evil.example/mcp", "https://localhost/mcp"])
+def test_build_config_requires_loopback_http(url: str) -> None:
+    assert wire.build_codex_mcp_server_config(_spec(mcp_url=url)) is None
 
 
 @pytest.mark.parametrize(
@@ -213,6 +221,46 @@ def test_elicitation_is_forbidden() -> None:
     assert wire.is_forbidden_elicitation_method("mcpServer/elicitation/request") is True
     assert wire.is_forbidden_elicitation_method("  MCPSERVER/Elicitation/Request ") is True
     assert wire.is_forbidden_elicitation_method("item/started") is False
+    assert wire.is_forbidden_elicitation_method(None) is False
+
+
+def test_turn_notification_blocks_elicitation() -> None:
+    from core.stdio_resident import codex_protocol_fsm as fsm
+
+    state = fsm.ProtocolState(
+        phase=fsm.ProtocolPhase.TURN_ACTIVE,
+        thread_id="thread-1",
+        turn_id="turn-1",
+        suppress_tools=True,
+        zero_canon=False,
+    )
+    method = "mcpServer/elicitation/request"
+    next_state, effects = fsm._on_turn_notification(state, method, {"threadId": "thread-1", "turnId": "turn-1"})
+
+    assert next_state is state
+    (effect,) = effects
+    assert effect == fsm.ProtocolEffect(
+        fsm.EffectKind.EMIT_PROGRESS,
+        {
+            "kind": "suppressed_native_tool_blocked",
+            "blocked_method": method,
+            "blocked_native_tool": True,
+            "thread_id": "thread-1",
+            "turn_id": "turn-1",
+        },
+    )
+
+
+def test_attach_logs_redacted_bearer(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(wire, "read_native_mcp_flag", lambda _env: True)
+    params: dict[str, object] = {}
+    with caplog.at_level("DEBUG", logger=wire.__name__):
+        assert wire.attach_codex_mcp_config(params, scope=_scope()) is True
+
+    assert "codex_mcp_attached:" in caplog.text
+    assert "<REDACTED>" in caplog.text
+    assert TOKEN not in caplog.text
+    assert params["config"] == {"mcp_servers": EXPECTED_SERVERS}
 
 
 @pytest.mark.parametrize("header", ["Authorization", "authorization", "AUTHORIZATION"])

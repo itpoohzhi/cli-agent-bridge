@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Final, cast
+from urllib.parse import urlsplit
 
 from core.stdio_resident.gateway_policy import resolve_live_flag_state
 from core.stdio_resident.mcp_capture_server import TurnWireSessionScope
 
 if TYPE_CHECKING:
     from core.stdio_resident.mcp_capture_server import TurnMcpSessionSpec
+
+logger = logging.getLogger(__name__)
 
 NATIVE_MCP_ENABLED_ENV: Final[str] = "BRIDGE_CODEX_NATIVE_MCP_ENABLED"
 
@@ -41,14 +45,23 @@ def build_codex_mcp_server_config(spec: TurnMcpSessionSpec) -> dict[str, object]
         return None
     if spec.gateway_kind not in _ALLOWED_GATEWAY_KINDS:
         return None
+    if not spec.allowed_tool_names or any(not n.strip() or "*" in n for n in spec.allowed_tool_names):
+        return None
+    try:
+        parsed = urlsplit(spec.mcp_url)
+        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            return None
+    except ValueError:
+        return None
+    if parsed.username is not None or "\\" in parsed.netloc:
+        return None
+    allowed = sorted(spec.allowed_tool_names)
     entry: dict[str, object] = {
         "url": spec.mcp_url,
         "http_headers": {"Authorization": f"Bearer {spec.bearer_token}"},
+        "enabled_tools": allowed,
+        "tools": {name: {"approval_mode": "approve"} for name in allowed},
     }
-    if spec.allowed_tool_names:
-        allowed = sorted(spec.allowed_tool_names)
-        entry["enabled_tools"] = allowed
-        entry["tools"] = {name: {"approval_mode": "approve"} for name in allowed}
     return {spec.server_name: entry}
 
 
@@ -71,6 +84,7 @@ def attach_codex_mcp_config(
     cfg: dict[str, object] = dict(cast(Mapping[str, object], raw)) if isinstance(raw, Mapping) else {}
     cfg["mcp_servers"] = mcp_servers
     params["config"] = cfg
+    logger.debug("codex_mcp_attached: %s", redact_mcp_config(cfg))
     return True
 
 
@@ -89,9 +103,9 @@ def is_allowed_bridge_mcp_item(
     return isinstance(tool, str) and tool in allowed_tools
 
 
-def is_forbidden_elicitation_method(method: str) -> bool:
+def is_forbidden_elicitation_method(method: object) -> bool:
     """Fail-closed: любой метод с ``elicitation`` в имени запрещён."""
-    return "elicitation" in method.strip().lower()
+    return isinstance(method, str) and "elicitation" in method.strip().lower()
 
 
 def _redact_server(server: object) -> object:

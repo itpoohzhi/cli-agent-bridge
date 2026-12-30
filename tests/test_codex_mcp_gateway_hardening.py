@@ -154,6 +154,53 @@ def test_inflight_capture_does_not_wake_swapped_in_turn() -> None:
         srv.close()
 
 
+def test_swap_closes_old_before_new_visible(monkeypatch: pytest.MonkeyPatch) -> None:
+    sess1, sess2 = _session(), _session()
+    srv = McpLoopbackServer(sess1)
+    session_cls = type(sess1)
+    real_close_turn = session_cls.close_turn
+    seen: list[tuple[bool, bool, bool]] = []
+
+    def spy(self: Any) -> None:
+        before = srv.session is sess1
+        real_close_turn(self)
+        seen.append((self is sess1, before, srv.session is sess1))
+
+    monkeypatch.setattr(session_cls, "close_turn", spy)
+    try:
+        srv.swap_session(sess2)
+        # Exactly one close, on the old session, while the old session was still the visible one.
+        assert seen == [(True, True, True)]
+        assert srv.session is sess2
+    finally:
+        srv.close()
+
+
+def test_old_handler_waits_on_its_own_release_event_after_swap() -> None:
+    sess1, sess2 = _session(), _session()
+    srv = McpLoopbackServer(sess1, cancel_wait_s=0.0)
+    try:
+        rel1 = srv.signal_captured(sess1)
+        assert rel1 is not None
+        assert rel1.is_set() is False
+        srv.swap_session(sess2)
+        # The old waiter is unblocked at once; the new turn starts unreleased.
+        assert rel1.is_set() is True
+        assert srv.wait_for_release() is False
+        assert not srv.captured_event.is_set()
+        # A late signal from the old session must not touch the new turn.
+        assert srv.signal_captured(sess1) is None
+        assert not srv.captured_event.is_set()
+        rel2 = srv.signal_captured(sess2)
+        assert rel2 is not None
+        assert rel2 is not rel1
+        assert rel2.is_set() is False
+        srv.release_turn()
+        assert rel2.is_set() is True
+    finally:
+        srv.close()
+
+
 def test_http_get_405_and_delete_204_with_auth() -> None:
     srv = McpLoopbackServer(_session())
     try:
