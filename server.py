@@ -231,7 +231,7 @@ from core.http_usage import (  # noqa: E402
     sse_usage_chunk,
 )
 from core.turn_dispatch import ToolSchemaScope, dispatch_turn  # noqa: E402
-from core.turn_error_outcome import classify_neutral_format_error  # noqa: E402
+from core.turn_error_outcome import classify_turn_failure, is_early_stop_isolation_enabled  # noqa: E402
 from core.request_telemetry import RequestTelemetryStore  # noqa: E402
 from core.agy_auth_metadata import capture_agy_slot_header  # noqa: E402
 from core.telemetry_hooks import (  # noqa: E402
@@ -6857,7 +6857,8 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                 _PENALTY_TRACKER.record_start_success(model_id)
             return
         state = out.get("state")
-        neutral = state if state in _RESILIENCE_NEUTRAL_STATES else classify_neutral_format_error(out.get("error_kind"))
+        decision = classify_turn_failure(out.get("error_kind"), state=state, http_status=out.get("http_status"), error_text=out.get("error"), isolate_early_stop=is_early_stop_isolation_enabled())
+        neutral = state if state in _RESILIENCE_NEUTRAL_STATES else (decision.reason if not decision.penalize_model else None)
         if neutral:
             lease.record_discard(str(neutral))
         else:
