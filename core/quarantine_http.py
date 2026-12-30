@@ -199,4 +199,5 @@ def handle_quarantine_get(
             mid = getattr(m, "id", None) or getattr(m, "name", None) or str(m)
             if mid and mid not in catalog_models:
                 catalog_models.append(mid)
-        handler._send(200, tracker.get_quarantine_payload(catalog_models))
+        payload = tracker.get_quarantine_payload(catalog_models)
+        handler._send(200, payload)

@@ -9,6 +9,7 @@ from typing import Final, Protocol
 
 from core.context_overflow_wire import OVERFLOW_ERROR_CODE
 from core.log_redaction import redact_log_text
+from core.refusal_log import emit_safe_log
 from core.runtime_env import positive_int
 from core.stdio_resident.disconnect_guard import is_client_disconnected_error
 from core.stdio_resident.turn_error_sse import (
@@ -79,15 +80,18 @@ def _emit_turn_error_response(
     if not has_live_bytes:
         setattr(ctx.handler, "_response_status", status)
     safe_err = _sanitize_log_text(resp.message, extra_code=resp.code)
-    ctx.log_fn(f"{log_tag} status={status} code={resp.code} err={safe_err!r}")
+    emit_safe_log(
+        ctx.log_fn, f"{log_tag} status={status} code={resp.code} err={safe_err!r}"
+    )
     _ = ctx.emit(resp.sse)
 
 
 def _emit_midstream_error(ctx: SseErrorContext, resp: TurnErrorResponse) -> None:
     """Emit a sanitized mid-stream error frame with finish_reason=None and [DONE]."""
     safe_err = _sanitize_log_text(resp.message, extra_code=resp.code)
-    ctx.log_fn(
-        f"live_dispatch_failed status={resp.status} code={resp.code} err={safe_err!r}"
+    emit_safe_log(
+        ctx.log_fn,
+        f"live_dispatch_failed status={resp.status} code={resp.code} err={safe_err!r}",
     )
     if resp.code == _GENERIC_TURN_ERROR_CODE:
         frame = ctx.stream_error_frame(resp.message, finish_reason=None)
@@ -109,7 +113,9 @@ def handle_sse_stream_exception(
     if bool(getattr(ctx.handler, "_client_write_dead", False)) or is_client_disconnected_error(exc):
         setattr(ctx.handler, "_client_write_dead", True)
         safe_err = _sanitize_log_text(repr(exc))
-        ctx.log_fn(f"client_write_dead: dispatch error suppressed err={safe_err!r}")
+        emit_safe_log(
+            ctx.log_fn, f"client_write_dead: dispatch error suppressed err={safe_err!r}"
+        )
         ctx.lease.record_discard("client_disconnected")
         return True
     effective_live = live_sent if live_sent > 0 else 0

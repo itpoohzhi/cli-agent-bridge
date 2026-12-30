@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 from core.quarantine_cache_sync import QuotaCache, canonical_transport, mirror_quarantine
 from core.quarantine_machine import EngineContext, Event, Ledger, LedgerError, acquire_probe
@@ -273,28 +273,26 @@ class QuarantineV2Tracker:
             ctx = self._ctx
             layer = load_static_layer(ctx.hard_exclude_path, ctx.model_notes_path)
             penalized, records_view, last_tick, read_err = snapshot_payload(ctx, now)
-            return {
-                "engine": "v2",
-                "mode": ctx.cfg.MODE,
-                "enabled": self.enabled,
-                "max_start_fails": self.max_start_fails,
-                "cooldown_seconds": self.cooldown_seconds,
-                "penalized_count": len(penalized),
-                "penalized_models": penalized,
-                "available_models": all_catalog_models or [],
-                "v2": {
-                    "state_dir": str(ctx.state_dir),
-                    "hard_exclude_verified": layer.verified,
-                    "hard_exclude_count": layer.count,
-                    "hard_exclude_error": layer.error,
-                    "last_tick_at": last_tick,
-                    "read_error": read_err,
-                    "records_count": len(records_view),
-                    "records": records_view,
-                    "config_sources": dict(self._settings.config_sources),
-                    **self._mode_meta(),
-                },
-            }
+            payload: dict[str, Any] = dict(
+                engine="v2", mode=ctx.cfg.MODE, enabled=self.enabled, max_start_fails=self.max_start_fails,
+                cooldown_seconds=self.cooldown_seconds, penalized_count=len(penalized), penalized_models=penalized,
+                available_models=all_catalog_models or [], v2={
+                    "state_dir": str(ctx.state_dir), "hard_exclude_verified": layer.verified, "hard_exclude_count": layer.count,
+                    "hard_exclude_error": layer.error, "last_tick_at": last_tick, "read_error": read_err, "records_count": len(records_view),
+                    "records": records_view, "config_sources": dict(self._settings.config_sources), **self._mode_meta()})
+        if (runtime := get_runtime()).is_enabled():
+            from core.model_penalty_sq import ModelPenaltySQ
+            from core.quarantine_projection import merge_v2_and_sq_entries
+            sq = ModelPenaltySQ()
+            q_fn = getattr(self._quota_cache, "expires_at", None) or getattr(
+                runtime.owner, "quota_expires_fn", None
+            )
+            if callable(q_fn):
+                sq.set_quota_expires_fn(cast(Callable[[str], float], q_fn))
+            sq_entries, cap = sq.admin_snapshot_entries(runtime, now)
+            merged = merge_v2_and_sq_entries(penalized, sq_entries)
+            payload.update(penalized_count=len(merged), penalized_models=merged, sq_capacity=cap)
+        return payload
     def start_ticker(self, stop_event: threading.Event | None = None) -> threading.Thread:
         """Запускает фоновый поток tick/gc v2; останавливается по stop_event."""
         with self._lock:

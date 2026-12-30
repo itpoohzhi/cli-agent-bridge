@@ -177,7 +177,7 @@ def _record_attempt_error(ctx: _AttemptContext, guard: CBAttemptGuard, error: Ba
     if recorded is not None:
         ctx.runtime.effective_error = recorded
         ctx.runtime._effective_error_source = error
-    ctx.ports.note_attempt_error(ctx.route, ctx.spec.backend, error)
+    ctx.ports.note_attempt_error(ctx.route, ctx.spec.backend, effective_recorded_refusal(error, recorded))
     return effective_recorded_refusal(error, recorded)
 
 
@@ -202,11 +202,11 @@ def _execute_attempt(ctx: _AttemptContext) -> None:
     attempt.advance(AttemptPhase.CONNECTING)
     try:
         clear_handler_client_gone_latched(ctx.route.handler)
+        if getattr(ctx.route.handler, '_slot_ref', None) is not None:
+            ctx.route.handler._slot_ref = 'none'
         check = ctx.key_failover_check
         with ledger_failover_check(
-            (lambda err: bool(check(ctx.spec.backend, err)))
-            if callable(check)
-            else None
+            (lambda err: bool(check(ctx.spec.backend, err))) if callable(check) else None
         ):
             ctx.ports._attempt(ctx.route, ctx.spec, ctx.body, attempt)
         if not (client_gone_terminal_enabled() and is_handler_client_gone_latched(ctx.route.handler)):

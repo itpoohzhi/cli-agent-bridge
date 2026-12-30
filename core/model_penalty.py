@@ -672,10 +672,10 @@ class ModelPenaltyTracker:
     ) -> dict[str, Any]:
         """Return quarantine configuration and active stored penalties."""
         if (runtime := get_runtime()).is_enabled():
-            config = runtime.config_adapter.current()
-            statuses = [status for status in self.get_all_penalties().values() if status["is_penalized"]]
-            return {"enabled": True, "max_start_fails": config.failure_threshold, "cooldown_seconds": config.quarantine_ttl_s,
-                    "penalized_count": len(statuses), "penalized_models": statuses, "available_models": all_catalog_models or []}
+            now_s = time.time()
+            statuses, sq_capacity = self._sq.admin_snapshot_entries(runtime, now_s)
+            return {"enabled": True, "max_start_fails": (config := runtime.config_adapter.current()).failure_threshold, "cooldown_seconds": config.quarantine_ttl_s,
+                    "penalized_count": len(statuses), "penalized_models": statuses, "available_models": all_catalog_models or [], "sq_capacity": sq_capacity, "engine": "sq"}
         def operation() -> tuple[dict[str, Any], bool]:
             now = time.time()
             penalized_models = []
