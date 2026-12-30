@@ -150,9 +150,9 @@ def _start_thread(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     allow_inst = zc or (st and not codex_wire.is_server_exec_plan(p.get("exec_plan")))
     base_inst, dev_inst = (_str(p.get("base_instructions")), _str(p.get("developer_instructions"))) if allow_inst else (None, None)
     params.update({k: v for k, v in (("baseInstructions", base_inst), ("developerInstructions", dev_inst)) if v is not None})
-    dev_enforce = bool(allow_inst and dev_inst is not None and ccp.COMMENTARY_NO_STOP_DIRECTIVE in dev_inst)
-    policy_fp = csp.compute_codex_policy_fp(base_instructions=cast(str | None, params.get("baseInstructions")), developer_instructions=cast(str | None, params.get("developerInstructions")),
-                                            suppress_tools=st, zero_canon=zc, native_enabled=bool(p.get("native_system_enabled", False))) if allow_inst else ""
+    raw_enf = p.get("developer_instructions_enforce")
+    dev_enforce = bool(allow_inst and (raw_enf if isinstance(raw_enf, bool) else (dev_inst is not None and ccp.COMMENTARY_NO_STOP_DIRECTIVE in dev_inst)))
+    policy_fp = csp.compute_codex_policy_fp(base_instructions=base_inst, developer_instructions=dev_inst, suppress_tools=st, zero_canon=zc, native_enabled=bool(p.get("native_system_enabled", False))) if allow_inst else ""
     if zc or st:
         params["sandbox"], params["approvalPolicy"] = "read-only", "never"
     nxt = ProtocolState(phase=ProtocolPhase.THREAD_STARTING, epoch=s.epoch + 1, next_request_id=rid + 1, pending_request_id=rid, zero_canon=zc, suppress_tools=st, requested_model=model, requested_service_tier=service_tier, user_agent=s.user_agent, pending_utf8=s.pending_utf8, developer_instructions_enforce=dev_enforce, policy_fp=policy_fp)

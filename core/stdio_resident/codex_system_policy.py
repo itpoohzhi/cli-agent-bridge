@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Final, cast
 
@@ -11,6 +12,10 @@ from core.claude_system_prompt import extract_leading_system_prompt
 from core.stdio_resident.gateway_policy import resolve_live_flag_state
 
 NATIVE_SYSTEM_INSTRUCTIONS_ENV: Final[str] = "BRIDGE_CODEX_NATIVE_SYSTEM_INSTRUCTIONS_ENABLED"
+_ROLE_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"\[(?:system|user|assistant|developer|tool(?:\s+result[^\n\]]*)?|attachments)\](?:\r?\n|$)",
+    re.IGNORECASE,
+)
 
 
 def read_native_system_flag(
@@ -41,7 +46,6 @@ def extract_codex_caller_system(messages: object) -> str:
     ]
     extracted = extract_leading_system_prompt(records)
     return extracted.system_text or ""
-    return extracted.system_prompt or ""
 
 
 def compose_codex_instructions(
@@ -75,7 +79,7 @@ def strip_leading_system_block(prompt: str, caller_system: str) -> str:
     remainder = prompt[offset:]
     if remainder.startswith(("\n", "\r\n")):
         remainder = remainder.partition("\n")[2]
-    elif not remainder.startswith("["):
+    if not _ROLE_HEADER_RE.match(remainder):
         return prompt
     return remainder if remainder.strip() else prompt
 

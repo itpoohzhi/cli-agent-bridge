@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 from core import exec_profile_codex_context as codex
 from core.exec_profile_resident import _resident_context
 from core.exec_profile_types import ExecPlan
+from core.stdio_resident.codex_commentary_policy import COMMENTARY_NO_STOP_DIRECTIVE
 from core.stdio_resident.codex_protocol_fsm import (
     EffectKind,
     EventKind,
@@ -32,6 +33,7 @@ from core.stdio_resident.codex_tool_suppression import (
     SUPPRESSION_BASE_INSTRUCTIONS,
     SUPPRESSION_DEVELOPER_INSTRUCTIONS,
 )
+from core.stdio_resident.gateway_policy import ConfigSnapshotError
 from core.stdio_resident.types import SLOT_PROFILE_TOOLS_SUPPRESSED
 
 
@@ -85,8 +87,10 @@ class _Driver:
     def _await_phase(self, handle: Any, phase: ProtocolPhase, timeout_s: float) -> bool:
         if phase is not ProtocolPhase.THREAD_READY or self.frames[-1]["method"] != "thread/start":
             return False
-        self._state = replace(self._state, phase=phase, thread_id=f"thread-{len(self.frames)}")
-        return True
+        rid = self.frames[-1]["id"]
+        reply = {"jsonrpc": "2.0", "id": rid, "result": {"thread": {"id": f"thread-{len(self.frames)}"}}}
+        self._apply(ProtocolEvent(EventKind.SERVER_FRAME, reply))
+        return self._state.phase is phase
 
 
 def _prepare(driver: _Driver, ctx: dict[str, Any]) -> bool:
@@ -131,7 +135,7 @@ class CodexNativeSystemIntegrationTest(unittest.TestCase):
         prompt = ctx["_full_prompt_fallback"]
         self.assertEqual(_input(driver, prompt, ctx)[0]["text"], prompt)
 
-    def test_native_instructions_and_real_fsm_fingerprint(self) -> None:
+    def test_native_instructions_and_full_fsm_lifecycle(self) -> None:
         ctx = _context()
         params = _thread_params(ctx)
         dev = SUPPRESSION_DEVELOPER_INSTRUCTIONS + "\n\nPolicy v1"
@@ -146,19 +150,25 @@ class CodexNativeSystemIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(driver._state.policy_fp, expected)
         self.assertEqual(driver.frames[0]["params"]["developerInstructions"], dev)
-        parts = _input(driver, ctx["_full_prompt_fallback"], ctx)
-        self.assertEqual(parts[0]["text"], "[user]\nHello")
+        frame = json.loads(codex.encode_codex_v2_turn(driver, ctx["_full_prompt_fallback"], ctx))
+        self.assertEqual(frame["params"]["input"][0]["text"], "[user]\nHello")
+        self.assertEqual(driver._state.policy_fp, expected)
+        tid = driver._state.thread_id
+        driver._apply(ProtocolEvent(EventKind.SERVER_FRAME, {"jsonrpc": "2.0", "id": frame["id"], "result": {"turn": {"id": "turn-1"}}}))
+        self.assertEqual(driver._state.policy_fp, expected)
+        done = {"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"id": "turn-1", "status": "completed"}}}
+        driver._apply(ProtocolEvent(EventKind.SERVER_FRAME, done))
+        self.assertEqual(driver._state.phase, ProtocolPhase.COMPLETED)
+        self.assertEqual(driver._state.policy_fp, expected)
 
     def test_warm_policy_drift_6c1b7f64(self) -> None:
         driver = _Driver()
         self.assertTrue(_prepare(driver, _context()))
-        first_fp = driver._state.policy_fp
-        first_id = driver._state.thread_id
+        first_fp, first_id = driver._state.policy_fp, driver._state.thread_id
         self.assertTrue(first_fp)
         self.assertTrue(_prepare(driver, _context()))
         self.assertEqual(len(driver.frames), 1)
-        self.assertEqual(driver._state.thread_id, first_id)
-        self.assertEqual(driver._state.policy_fp, first_fp)
+        self.assertEqual((driver._state.thread_id, driver._state.policy_fp), (first_id, first_fp))
         self.assertTrue(_prepare(driver, _context("Policy v2")))
         self.assertEqual([frame["method"] for frame in driver.frames], ["thread/start"] * 2)
         self.assertNotEqual(driver._state.thread_id, first_id)
@@ -167,6 +177,44 @@ class CodexNativeSystemIntegrationTest(unittest.TestCase):
             driver.frames[-1]["params"]["developerInstructions"],
             SUPPRESSION_DEVELOPER_INSTRUCTIONS + "\n\nPolicy v2",
         )
+
+    def test_developer_instructions_override_preserves_caller_system_b1(self) -> None:
+        ctx = {**_context("Policy secret"), "developer_instructions": "Custom override"}
+        params = _thread_params(ctx)
+        self.assertFalse(params["native_system_enabled"])
+        driver = _Driver()
+        self.assertTrue(_prepare(driver, ctx))
+        self.assertEqual(driver.frames[0]["params"]["developerInstructions"], "Custom override")
+        parts = _input(driver, ctx["_full_prompt_fallback"], ctx)
+        self.assertIn("[system]\nPolicy secret", parts[0]["text"])
+        self.assertEqual(parts[0]["text"], ctx["_full_prompt_fallback"])
+
+    def test_caller_directive_in_off_mode_reuses_warm_thread_b3(self) -> None:
+        ctx = _context(f"Caller rule: {COMMENTARY_NO_STOP_DIRECTIVE}")
+        driver = _Driver()
+        with patch.object(codex, "read_commentary_mode", return_value="off"):
+            self.assertTrue(_prepare(driver, ctx))
+            first_id = driver._state.thread_id
+            self.assertFalse(driver._state.developer_instructions_enforce)
+            self.assertIn(COMMENTARY_NO_STOP_DIRECTIVE, driver.frames[0]["params"]["developerInstructions"])
+            self.assertTrue(_prepare(driver, ctx))
+        self.assertEqual(len(driver.frames), 1)
+        self.assertEqual(driver._state.thread_id, first_id)
+
+    def test_pinned_decision_survives_flag_flip_or_snapshot_error_b4(self) -> None:
+        ctx = _context()
+        for kind in ("flip_off", "snapshot_error"):
+            with self.subTest(kind=kind):
+                os.environ[NATIVE_SYSTEM_INSTRUCTIONS_ENV] = "1"
+                driver = _Driver()
+                self.assertTrue(_prepare(driver, ctx))
+                if kind == "flip_off":
+                    os.environ[NATIVE_SYSTEM_INSTRUCTIONS_ENV] = "0"
+                    parts = _input(driver, ctx["_full_prompt_fallback"], ctx)
+                else:
+                    with patch.object(codex, "read_native_system_flag", side_effect=ConfigSnapshotError("down")):
+                        parts = _input(driver, ctx["_full_prompt_fallback"], ctx)
+                self.assertEqual(parts[0]["text"], "[user]\nHello")
 
     def test_stale_or_missing_fingerprint_uses_full_fallback(self) -> None:
         for fp in ("", "stale"):

@@ -96,19 +96,23 @@ class CallerSystemTests(unittest.TestCase):
 
     def test_strip_exact_block_and_preserve_original_remainder(self) -> None:
         strip = csp.strip_leading_system_block
-        self.assertEqual(strip("[system]\ncaller\n\n[user]\nhello", " caller "), "[user]\nhello")
-        self.assertEqual(strip("[system]\ncaller\n[user]\nhello", "caller"), "[user]\nhello")
+        self.assertEqual(strip("[system]\nPolicy\n\n[user]\nHello", " Policy "), "[user]\nHello")
+        self.assertEqual(strip("[system]\nPolicy\n[user]\nHello", "Policy"), "[user]\nHello")
         prompt = "[system]\r\nfirst\r\nsecond\r\n\r\n[user]\r\nhello\r\n"
         self.assertEqual(strip(prompt, "first\nsecond"), "[user]\r\nhello\r\n")
         self.assertEqual(strip(prompt, "first\r\nsecond"), "[user]\r\nhello\r\n")
+        proto = "[system]\n# Tool calling protocol\nKeep this directive."
+        self.assertEqual(strip(f"[system]\nPolicy\n\n{proto}\n\n[user]\nHello", "Policy"), f"{proto}\n\n[user]\nHello")
 
-    def test_strip_protects_mismatch_and_empty_remainder(self) -> None:
+    def test_strip_protects_boundary_mismatch_and_empty_remainder(self) -> None:
         for prompt, caller in (
             ("", "caller"),
             ("[system]\ncaller\n\n[user]\nhello", " "),
             ("[system]\r\nother\r\n\r\n[user]\r\nhello", "caller"),
             ("[system]\ncaller-extra\n\n[user]\nhello", "caller"),
             ("[system]\ncaller\ncontinued\n\n[user]\nhello", "caller"),
+            ("[system]\nPolicy\n\nMore policy\n\n[user]\nHello", "Policy"),
+            ("[system]\nPolicy\n[arbitrary]\nHello", "Policy"),
             ("prefix\n[system]\ncaller\n\n[user]\nhello", "caller"),
             ("[system]\ncaller", "caller"),
             ("[system]\ncaller\n\n", "caller"),
@@ -118,10 +122,12 @@ class CallerSystemTests(unittest.TestCase):
                 self.assertEqual(csp.strip_leading_system_block(prompt, caller), prompt)
 
     def test_strip_never_removes_tool_protocol(self) -> None:
-        protocol = "# Tool calling protocol\nKeep this directive."
+        protocol = "[system]\n# Tool calling protocol\nKeep this directive."
         prompt = f"[system]\ncaller\n\n{protocol}\n\n[user]\nhello"
         self.assertEqual(csp.strip_leading_system_block(prompt, "caller"), f"{protocol}\n\n[user]\nhello")
         self.assertEqual(csp.strip_leading_system_block(prompt, f"caller\n\n{protocol}"), prompt)
+        bare = "[system]\ncaller\n\n# Tool calling protocol\nKeep.\n\n[user]\nhello"
+        self.assertEqual(csp.strip_leading_system_block(bare, "caller"), bare)
         prefixed = f"{protocol}\n\n[system]\ncaller\n\n[user]\nhello"
         self.assertEqual(csp.strip_leading_system_block(prefixed, "caller"), prefixed)
 
@@ -158,17 +164,23 @@ class PolicyFingerprintTests(unittest.TestCase):
 
 
 class ProtocolPolicyTests(unittest.TestCase):
-    def _start(self, dev: str, native: bool, suppress: bool = True, zero: bool = False) -> fsm.ProtocolState:
+    def _start(
+        self, dev: str, native: bool, suppress: bool = True, zero: bool = False,
+        enforce: bool | None = None,
+    ) -> fsm.ProtocolState:
         initial = fsm.ProtocolState(phase=fsm.ProtocolPhase.INITIALIZED)
-        event = fsm.ProtocolEvent(fsm.EventKind.START_THREAD, {
+        payload: dict[str, object] = {
             "base_instructions": "база", "developer_instructions": dev,
             "suppress_tools": suppress, "zero_canon": zero, "native_system_enabled": native,
-        })
-        state, effects = fsm.transition(initial, event)
+        }
+        if enforce is not None:
+            payload["developer_instructions_enforce"] = enforce
+        state, effects = fsm.transition(initial, fsm.ProtocolEvent(fsm.EventKind.START_THREAD, payload))
         self.assertEqual(state.phase, fsm.ProtocolPhase.THREAD_STARTING)
         self.assertEqual(effects[0].payload["method"], "thread/start")
         params = cast(Mapping[str, object], effects[0].payload["params"])
         self.assertNotIn("native_system_enabled", params)
+        self.assertNotIn("developer_instructions_enforce", params)
         self.assertNotIn("policy_fp", params)
         if suppress or zero:
             self.assertEqual(params["baseInstructions"], "база")
@@ -190,6 +202,12 @@ class ProtocolPolicyTests(unittest.TestCase):
         self.assertTrue(changed_dev.developer_instructions_enforce)
         self.assertTrue(changed_native.developer_instructions_enforce)
         self.assertFalse(self._start("dev", True).developer_instructions_enforce)
+
+    def test_explicit_enforce_false_overrides_directive_in_caller_text(self) -> None:
+        dev = f"gateway\n\n{ccp.COMMENTARY_NO_STOP_DIRECTIVE}"
+        self.assertFalse(self._start(dev, True, enforce=False).developer_instructions_enforce)
+        self.assertTrue(self._start("gateway", True, enforce=True).developer_instructions_enforce)
+        self.assertFalse(self._start(dev, True, suppress=False, enforce=True).developer_instructions_enforce)
 
     def test_instruction_gate_and_legacy_default(self) -> None:
         self.assertEqual(fsm.ProtocolState().policy_fp, "")
