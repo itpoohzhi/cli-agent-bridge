@@ -16,7 +16,7 @@ from adapters.stdio_drivers.agy_pool_usage import PoolTurnUsageTracker
 from adapters.stdio_drivers.agy_resident_turn_io import encode_measured_frame, read_resident_turn_stream
 from adapters.stdio_drivers.agy_stream_transport import StreamAcc, WorkerTransport, emit_chunk, error_result, is_cancelled, merge_usage
 from core.agy_conversation_store import PromptCheckpoint
-from core.agy_native_early_stop import NATIVE_TOOL_EARLY_STOP_ERR, ctx_has_attachments, load_native_tool_early_stop_enabled, should_early_stop_native_tool
+from core.agy_native_early_stop import NATIVE_TOOL_EARLY_STOP_ERR, ctx_has_attachments, ctx_is_zero_canon, load_native_tool_early_stop_enabled, should_early_stop_native_tool
 from core.agy_resume_plan import TurnShape, build_echo, make_checkpoint, select_delta, shape_fingerprint
 from core.agy_resident_home import PoolPolicy
 from core.agy_turn_policy import AgyTurnPolicy
@@ -212,10 +212,10 @@ class PoolTurnStream:
                 return False
             if self._acc.err:
                 return False
-            if self._native_tool_early_stop and chunk is not None and should_early_stop_native_tool(
+            if self._native_tool_early_stop and chunk is not None and chunk.tool_calls and should_early_stop_native_tool(
                 emulate_tools=bool(self._ctx.emulate_tools), has_attachments=ctx_has_attachments(self._ctx),
-                zero_canon=bool(getattr(self._ctx, "zero_canon", False)), tool_calls=chunk.tool_calls,
-                enabled=self._native_tool_early_stop,
+                zero_canon=ctx_is_zero_canon(self._ctx), tool_calls=chunk.tool_calls,
+                enabled=self._native_tool_early_stop, is_terminal=bool(chunk.is_terminal or driver.is_terminal(line, chunk)),
             ):
                 _LOG.warning(
                     "%s req_id=%s count=%d", NATIVE_TOOL_EARLY_STOP_ERR,

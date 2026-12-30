@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -20,9 +21,11 @@ from core.agy_native_early_stop import (  # noqa: E402
     AGY_NATIVE_TOOL_EARLY_STOP_FLAG,
     NATIVE_TOOL_EARLY_STOP_ERR,
     ctx_has_attachments,
+    ctx_is_zero_canon,
     load_native_tool_early_stop_enabled,
     should_early_stop_native_tool,
 )
+from core.backend_adapter import TurnContext  # noqa: E402
 from core.launch_isolation_boundary import EMULATE_ISOLATION_SETTINGS_JSON  # noqa: E402
 from core.stdio_resident.protocol_driver import DecodedChunk  # noqa: E402
 from core.system_reason_codes import SYSTEM_REASON_CODES  # noqa: E402
@@ -42,6 +45,17 @@ def test_emulate_isolation_settings_json_denies_all_native_tools() -> None:
     assert parsed["trustedWorkspaces"] == []
     assert parsed["permissions"] == {"allow": [], "deny": ["*"]}
     assert parsed["toolPermission"] == "request-review"
+
+
+def test_emulate_isolation_settings_parity() -> None:
+    path = ROOT / "bridges" / "agy-bridge" / "agy_runtime" / "emulate_isolation.py"
+    spec = importlib.util.spec_from_file_location("agy_emulate_isolation_parity", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert json.loads(mod.EMULATE_SETTINGS_NO_ATTACHMENTS_JSON) == json.loads(
+        EMULATE_ISOLATION_SETTINGS_JSON
+    )
 
 
 def test_system_reason_codes_contains_expected_entries() -> None:
@@ -86,6 +100,20 @@ def test_load_native_early_stop_fail_closed_on_bad_config(tmp_path: Path) -> Non
     assert load_native_tool_early_stop_enabled(env=env_on, default_path=link) is False
 
 
+def test_load_native_early_stop_fail_closed_edge_configs(tmp_path: Path) -> None:
+    env_on = {AGY_NATIVE_TOOL_EARLY_STOP_FLAG: "true"}
+    payload = json.dumps({AGY_NATIVE_TOOL_EARLY_STOP_FLAG: True}).encode("utf-8")
+    oversized = tmp_path / "oversized.json"
+    oversized.write_bytes(payload + b" " * (1_048_577 - len(payload)))
+    assert load_native_tool_early_stop_enabled(env=env_on, default_path=oversized) is False
+    dir_path = tmp_path / "config_dir"
+    dir_path.mkdir()
+    assert load_native_tool_early_stop_enabled(env=env_on, default_path=dir_path) is False
+    bad_utf8 = tmp_path / "bad_utf8.json"
+    bad_utf8.write_bytes(b'{"AGY_NATIVE_TOOL_EARLY_STOP_ENABLED": true, "note": "\xff"}')
+    assert load_native_tool_early_stop_enabled(env=env_on, default_path=bad_utf8) is False
+
+
 @pytest.mark.parametrize(
     ("enabled", "emulate_tools", "has_attachments", "zero_canon", "tool_calls", "expected"),
     [
@@ -115,6 +143,17 @@ def test_should_early_stop_native_tool_matrix(
     ) is expected
 
 
+def test_should_early_stop_native_tool_skips_terminal() -> None:
+    assert should_early_stop_native_tool(
+        enabled=True,
+        emulate_tools=True,
+        has_attachments=False,
+        zero_canon=False,
+        tool_calls=[{"name": "write_file"}],
+        is_terminal=True,
+    ) is False
+
+
 @pytest.mark.parametrize(
     ("ctx_kwargs", "expected"),
     [
@@ -131,6 +170,17 @@ def test_should_early_stop_native_tool_matrix(
 )
 def test_ctx_has_attachments(ctx_kwargs: dict[str, Any], expected: bool) -> None:
     assert ctx_has_attachments(SimpleNamespace(**ctx_kwargs)) is expected
+
+
+def test_real_turn_context_attachments_and_zero_canon() -> None:
+    assert ctx_has_attachments(TurnContext(model="m", effort="low", prompt="p")) is False
+    ctx_att = TurnContext(model="m", effort="low", prompt="p", attachment_set=cast(Any, object()))
+    assert ctx_has_attachments(ctx_att) is True
+    ctx_img = TurnContext(model="m", effort="low", prompt="p", images=(cast(Any, object()),))
+    assert ctx_has_attachments(ctx_img) is True
+    ctx_zc = TurnContext(model="m", effort="low", prompt="p", handler=SimpleNamespace(_review_profile="zero-canon"))
+    assert ctx_is_zero_canon(ctx_zc) is True
+    assert ctx_is_zero_canon(TurnContext(model="m", effort="low", prompt="p")) is False
 
 
 def _make_chunk(
@@ -155,6 +205,15 @@ def _make_ctx(**overrides: bool) -> Any:
     return SimpleNamespace(**data)
 
 
+def _prepare_stream_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag_value: str
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AGY_BRIDGE_DYNAMIC_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("AGY_DYNAMIC_CONFIG_PATH", raising=False)
+    monkeypatch.setenv(AGY_NATIVE_TOOL_EARLY_STOP_FLAG, flag_value)
+
+
 class _FakeDriver:
     def __init__(self, chunks: list[Any], terminal_indices: set[int]) -> None:
         self._chunks = chunks
@@ -175,8 +234,7 @@ class _FakeDriver:
 def test_pool_turn_stream_early_stop_disabled(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv(AGY_NATIVE_TOOL_EARLY_STOP_FLAG, "false")
+    _prepare_stream_env(monkeypatch, tmp_path, "false")
     driver = _FakeDriver([_make_chunk([{"name": "write_file"}]), _make_chunk()], {1})
     stream = agy_pool_session.PoolTurnStream(_make_ctx(), None, threading.Lock(), lambda: True)
     assert stream._consume_line(driver, '{"type":"tool_call"}\n') is True
@@ -188,8 +246,7 @@ def test_pool_turn_stream_early_stop_disabled(
 def test_pool_turn_stream_early_stop_enabled(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv(AGY_NATIVE_TOOL_EARLY_STOP_FLAG, "true")
+    _prepare_stream_env(monkeypatch, tmp_path, "true")
     driver = _FakeDriver([_make_chunk([{"name": "write_file"}]), _make_chunk()], {1})
     stream = agy_pool_session.PoolTurnStream(_make_ctx(), None, threading.Lock(), lambda: True)
     assert stream._consume_line(driver, '{"type":"tool_call"}\n') is False
@@ -204,11 +261,53 @@ def test_pool_turn_stream_early_stop_enabled(
 def test_pool_turn_stream_early_stop_bypassed_by_ctx(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ctx_overrides: dict[str, bool]
 ) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv(AGY_NATIVE_TOOL_EARLY_STOP_FLAG, "true")
+    _prepare_stream_env(monkeypatch, tmp_path, "true")
     driver = _FakeDriver([_make_chunk([{"name": "write_file"}]), _make_chunk()], {1})
     stream = agy_pool_session.PoolTurnStream(_make_ctx(**ctx_overrides), None, threading.Lock(), lambda: True)
     assert stream._consume_line(driver, '{"type":"tool_call"}\n') is True
     assert stream._acc.err != NATIVE_TOOL_EARLY_STOP_ERR
     assert stream._consume_line(driver, '{"type":"result"}\n') is False
+    assert stream._acc.err != NATIVE_TOOL_EARLY_STOP_ERR
+
+
+def test_pool_turn_stream_early_stop_real_turn_context_triggers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _prepare_stream_env(monkeypatch, tmp_path, "true")
+    ctx = TurnContext(model="m", effort="low", prompt="p", emulate_tools=True)
+    driver = _FakeDriver([_make_chunk([{"name": "write_file"}]), _make_chunk()], {1})
+    stream = agy_pool_session.PoolTurnStream(ctx, None, threading.Lock(), lambda: True)
+    assert stream._consume_line(driver, '{"type":"tool_call"}\n') is False
+    assert stream._acc.err == NATIVE_TOOL_EARLY_STOP_ERR
+    assert driver.calls == 1
+
+
+def test_pool_turn_stream_early_stop_real_turn_context_zero_canon(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _prepare_stream_env(monkeypatch, tmp_path, "true")
+    ctx = TurnContext(model="m", effort="low", prompt="p", emulate_tools=True, handler=SimpleNamespace(_review_profile="zero-canon"))
+    driver = _FakeDriver([_make_chunk([{"name": "write_file"}]), _make_chunk()], {1})
+    stream = agy_pool_session.PoolTurnStream(ctx, None, threading.Lock(), lambda: True)
+    assert stream._consume_line(driver, '{"type":"tool_call"}\n') is True
+    assert stream._acc.err != NATIVE_TOOL_EARLY_STOP_ERR
+    assert stream._consume_line(driver, '{"type":"result"}\n') is False
+    assert stream._acc.err != NATIVE_TOOL_EARLY_STOP_ERR
+
+
+@pytest.mark.parametrize(
+    ("chunk_is_terminal", "terminal_indices"),
+    [(True, set()), (False, {0})],
+    ids=["chunk_is_terminal", "driver_is_terminal"],
+)
+def test_pool_turn_stream_early_stop_skips_terminal_chunk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, chunk_is_terminal: bool, terminal_indices: set[int]
+) -> None:
+    _prepare_stream_env(monkeypatch, tmp_path, "true")
+    chunk = _make_chunk([{"name": "write_file"}], is_terminal=chunk_is_terminal)
+    driver = _FakeDriver([chunk], terminal_indices)
+    stream = agy_pool_session.PoolTurnStream(_make_ctx(), None, threading.Lock(), lambda: True)
+    cont = stream._consume_line(driver, '{"type":"result"}\n')
+    if terminal_indices:
+        assert cont is False
     assert stream._acc.err != NATIVE_TOOL_EARLY_STOP_ERR
