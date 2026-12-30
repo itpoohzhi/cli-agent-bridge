@@ -77,8 +77,12 @@ class CodexRetentionAdapter:
 
     def validate_cursor_observation(self, obs: RawCursorObservation) -> tuple[bool, str]:
         """Accept only a confirmed, advancing cursor at the head of history."""
+        if obs.driver_id.strip().lower() != _DRIVER_ID:
+            return False, "driver_mismatch"
         if _is_blank(obs.wire_session_id):
             return False, "empty_wire_session_id"
+        if _is_placeholder_id(obs.wire_session_id):
+            return False, "placeholder_session_id"
         if _is_blank(obs.wire_turn_id):
             return False, "empty_wire_turn_id"
         if _is_blank(obs.after_cursor):
@@ -93,6 +97,8 @@ class CodexRetentionAdapter:
 
     def validate_reset_observation(self, obs: ResetObservation) -> tuple[bool, str]:
         """Accept only an acknowledged reset onto a real, distinct thread."""
+        if obs.driver_id.strip().lower() != _DRIVER_ID:
+            return False, "driver_mismatch"
         if obs.ack_ok is not True:
             return False, "reset_not_acknowledged"
         new_id: str | None = obs.new_resource_id

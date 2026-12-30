@@ -59,7 +59,12 @@ class MuseRetentionAdapter:
     def allowed_capabilities(
         self, ctx: DriverTurnContext, configured: frozenset[Capability]
     ) -> frozenset[Capability]:
-        if ctx.zero_canon or ctx.mcp_active or ctx.lifecycle_stop is not None:
+        if (
+            ctx.zero_canon
+            or ctx.mcp_active
+            or ctx.lifecycle_stop is not None
+            or not self._principal_hash_present()
+        ):
             return frozenset()
         return configured
 
@@ -146,9 +151,12 @@ def register_muse_retention_adapter(
     registry: DriverSyncRegistry,
     *,
     lifecycle_store: _InvalidatableStore | None = None,
+    principal_hash_check: Callable[[], bool] | None = None,
     replace: bool = False,
 ) -> MuseRetentionAdapter:
     """Create the adapter, register it and return it."""
-    adapter = MuseRetentionAdapter(lifecycle_store)
+    adapter = MuseRetentionAdapter(
+        lifecycle_store, principal_hash_check=principal_hash_check
+    )
     registry.register(adapter, replace=replace)
     return adapter

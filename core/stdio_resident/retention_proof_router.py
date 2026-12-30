@@ -182,6 +182,8 @@ def route_passive_proof(
     ):
         return empty
     if obs is not None:
+        if obs.driver_id.strip().lower() != ticket.driver_id.strip().lower():
+            return _invalid("cursor_driver_mismatch")
         valid, reason = port.validate_cursor_observation(obs)
         if not obs.terminal_confirmed or not valid:
             return _invalid(reason or "cursor_not_confirmed")
@@ -193,6 +195,9 @@ def route_passive_proof(
         return RoutedProof(SyncProof(kind=ProofKind.LEGACY_CURRENT, turn=ticket.turn), state)
     if obs is None:
         return empty
+    prev = ticket.previous_cursor
+    if prev and (obs.after_cursor == prev or (obs.before_cursor and obs.before_cursor != prev)):
+        return _invalid("stale_previous_cursor")
     if not obs.after_cursor.strip() or obs.after_cursor == obs.before_cursor:
         return _invalid("cursor_not_advanced")
     try:
@@ -206,6 +211,8 @@ def route_passive_proof(
 def route_reset_proof(
     ticket: TurnTicket, port: DriverSyncPort, reset_obs: ResetObservation,
 ) -> RoutedProof:
+    if reset_obs.driver_id.strip().lower() != ticket.driver_id.strip().lower():
+        return _invalid("reset_driver_mismatch")
     valid, reason = port.validate_reset_observation(reset_obs)
     if not valid or not reset_obs.ack_ok:
         return _invalid(reason or "reset_not_acknowledged")

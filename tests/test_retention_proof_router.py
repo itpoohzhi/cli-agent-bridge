@@ -70,7 +70,7 @@ def _policy(enabled: bool = True) -> RetentionPolicy:
 
 
 _LEDGER = TurnLedger()
-_TICKET = _LEDGER.issue_ticket(epoch=2, driver_id="d", wire_session_id="s")
+_TICKET = _LEDGER.issue_ticket(epoch=2, driver_id="stub", wire_session_id="s")
 _CURSOR = RawCursorObservation(
     driver_id="stub", wire_session_id="s", wire_turn_id="t", before_cursor="a", after_cursor="b",
     terminal_confirmed=True,

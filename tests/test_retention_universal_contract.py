@@ -390,3 +390,82 @@ def test_shadow_promotion_gate(stats: ShadowSampleStats, expected: tuple[bool, s
     assert expected == shadow_promotion_ready(
         stats, min_ordinary=1000, min_thinking_only=30, max_diverge_rate=0.005
     )
+
+
+def test_r1_post_reset_disconnect_and_refused_retire_and_stale_prev() -> None:
+    from adapters.stdio_drivers.codex_retention_adapter import CodexRetentionAdapter
+    from adapters.stdio_drivers.muse_retention_adapter import MuseRetentionAdapter
+    from core.stdio_resident.retention_config import DriverTurnContext
+    from core.stdio_resident.retention_proof_router import TurnLedger, route_passive_proof, route_reset_proof
+    from core.stdio_resident.retention_contract import ProofKind
+
+    # 1. Post-reset disconnect re-probe retires instead of keeping fresh-only
+    driver = StubThirdDriver()
+    live = _load(
+        {
+            "LIVE": "true",
+            "ALLOW_THINKING_ONLY": "true",
+            "FRESH_RESET": "true",
+            "MAX_OUTPUT_TOKENS": "100",
+            "MAX_NON_ANSWER_STREAK": "3",
+            "RPC_TIMEOUT_S": "5.0",
+        }
+    )
+    flips = iter([False, False, True])
+    ledger = TurnLedger()
+    ticket = ledger.issue_ticket(epoch=1, driver_id="acme-stub", wire_session_id="s-1")
+    ctx = DriverTurnContext(driver_id="acme-stub", ephemeral=False, zero_canon=False, mcp_active=False)
+    rec = evaluate_turn_retention(
+        config=live,
+        receipts=ALL_PROVEN,
+        port=driver,
+        ctx=ctx,
+        ticket=ticket,
+        signals=_signals(""),
+        ledger=ledger,
+        handle_id="h-1",
+        reset_executor=driver.run_reset,
+        disconnect_probe=lambda: next(flips),
+        release_port=driver,
+    )
+    assert rec.effective_disposition is Disposition.RETIRE
+    assert rec.contract_decision is not None
+    assert rec.contract_decision.disposition is Disposition.RETIRE
+
+    # 2. Stale ticket.previous_cursor & driver_id mismatch rejected in router
+    stale_ticket = ledger.issue_ticket(
+        epoch=1, driver_id="acme-stub", wire_session_id="s-1", previous_cursor="c-1"
+    )
+    policy = live.to_policy(ALL_PROVEN)
+    assert policy is not None
+    from core.stdio_resident.retention_config import RawCursorObservation, ResetObservation
+    from core.stdio_resident.retention_proof_router import build_turn_facts
+    stale_obs = RawCursorObservation(
+        driver_id="acme-stub", wire_session_id="s-1", wire_turn_id="t-2",
+        before_cursor="", after_cursor="c-1", terminal_confirmed=True,
+    )
+    bad_drv = RawCursorObservation(
+        driver_id="other", wire_session_id="s-1", wire_turn_id="t-2",
+        before_cursor="c-1", after_cursor="c-2", terminal_confirmed=True,
+    )
+    facts = build_turn_facts(stale_ticket, _signals(""))
+    pol_rc = replace(policy, capabilities=frozenset({Capability.RESUMABLE_CURSOR}))
+    assert route_passive_proof(stale_ticket, facts, pol_rc, driver, stale_obs, ledger).proof.kind is ProofKind.NONE
+    assert route_passive_proof(stale_ticket, facts, pol_rc, driver, bad_drv, ledger).proof.kind is ProofKind.NONE
+    bad_rst = ResetObservation(
+        driver_id="other", old_resource_id="a", new_resource_id="b", ack_ok=True, resource_distinct=True
+    )
+    assert route_reset_proof(stale_ticket, driver, bad_rst).proof.kind is ProofKind.NONE
+
+    # 3. Codex rejects placeholder session id & wrong driver_id; Muse gates allowed_capabilities on principal_hash
+    codex = CodexRetentionAdapter()
+    assert codex.validate_cursor_observation(
+        RawCursorObservation("codex", "th-123", "t1", "a", "b", True, True)
+    ) == (False, "placeholder_session_id")
+    assert codex.validate_cursor_observation(
+        RawCursorObservation("other", "real-1", "t1", "a", "b", True, True)
+    ) == (False, "driver_mismatch")
+    muse = MuseRetentionAdapter(principal_hash_check=lambda: False)
+    assert muse.allowed_capabilities(
+        DriverTurnContext("muse", False, False, False), frozenset({Capability.RESUMABLE_CURSOR})
+    ) == frozenset()

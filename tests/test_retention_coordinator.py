@@ -52,6 +52,7 @@ class FakeConfig:
     mode: str
     policy: FakePolicy | None
     driver_id: str = "driver-x"
+    config_error: str | None = None
 
     def to_policy(self, _receipts: object) -> FakePolicy | None:
         return self.policy

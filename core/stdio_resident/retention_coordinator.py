@@ -2,10 +2,6 @@
 
 Proofs come only from the proof router; "off" and "shadow" never reset or release.
 If an exception escapes in live mode, the caller must retire the handle.
-
-UNVERIFIED: written from the W03 brief without sight of the sibling modules and never
-run. ``decision.disposition``, ``veto.reason``, ``routed.cursor_state`` and which
-sibling owns each name are inferred; type-check and test before merging.
 """
 
 from __future__ import annotations
@@ -145,6 +141,8 @@ class _Turn:
             stop = stops() if stops is not None else None
             if stop is not None:
                 self.facts = replace(self.facts, lifecycle_stop=stop)
+            if self._cut(probe):
+                return
             self.routed = rp.route_reset_proof(self.ticket, self.port, observation)
         except Exception:  # lease state is unknown: quarantine, never retry
             self.quarantined = True
@@ -154,7 +152,12 @@ class _Turn:
 
     def _cut(self, probe: _Probe | None) -> bool:
         gone = rc.LifecycleStop.DISCONNECTED
-        if probe is not None and probe():
+        try:
+            cut = probe() is True if probe is not None else False
+        except Exception:
+            self.quarantined = True
+            cut = True
+        if cut:
             self.facts = replace(self.facts, lifecycle_stop=gone)
         return self.facts.lifecycle_stop is gone
 
@@ -186,7 +189,8 @@ class _Turn:
             )
         if kept:
             return wanted
-        self._call(target.release_retire, handle_id, "release_retire")
+        if not self._call(target.release_retire, handle_id, "release_retire"):
+            self.quarantined = True
         return rc.Disposition.RETIRE
 
     def _call(self, action: Callable[[str], bool], handle: str, name: str = "") -> bool:
@@ -227,16 +231,21 @@ class _Turn:
 def _limits_unset(
     config: rcfg.RetentionConfig, target: ReleasePort | None, handle_id: str
 ) -> TurnOutcomeRecord:
+    reason = config.config_error or "limits_unset"
     event: dict[str, object] = {"driver": config.driver_id, "mode": config.mode}
-    event |= {"legacy_comparison": "NOT_COMPARABLE", "reason": "limits_unset"}
+    event |= {"legacy_comparison": "NOT_COMPARABLE", "reason": reason}
     if config.mode != "live":
         return TurnOutcomeRecord(None, None, event, 0, (), False, False, False)
+    quarantined = False
     if target is not None:
-        target.release_retire(handle_id)
+        try:
+            quarantined = target.release_retire(handle_id) is not True
+        except Exception:
+            quarantined = True
     calls = ("release_retire",) if target is not None else ()
     retire = rc.Disposition.RETIRE
     event["effective_disposition"] = retire.value
-    return TurnOutcomeRecord(None, retire, event, 0, calls, False, False, False)
+    return TurnOutcomeRecord(None, retire, event, 0, calls, quarantined, False, False)
 
 
 def evaluate_turn_retention(
@@ -269,7 +278,7 @@ def evaluate_turn_retention(
         return _limits_unset(config, release_port, handle_id)
     allowed = port.allowed_capabilities(ctx, base.capabilities)
     policy = replace(base, capabilities=base.capabilities & allowed)
-    routed = rp.route_passive_proof(ticket, facts, policy, port, obs, ledger)
+    routed = rp.route_passive_proof(ticket, facts, policy, port, obs, ledger) if veto.allowed else rp.RoutedProof(rp.no_proof(), rp.CursorState.NONE, veto.reason)
     turn = _Turn(config, port, ticket, policy, veto, facts, routed)
     if config.mode == "live":
         turn.settle_proof(reset_executor, disconnect_probe, lifecycle_stop_resampler)
