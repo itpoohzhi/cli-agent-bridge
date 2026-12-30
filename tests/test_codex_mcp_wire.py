@@ -25,7 +25,12 @@ TOKEN: Final[str] = "tok-secret-w6"
 TOOLS: Final[frozenset[str]] = frozenset({"read_file", "grep"})
 SERVER_PLAN: Final[object] = object()
 EXPECTED_SERVERS: Final[dict[str, object]] = {
-    "bridge": {"url": URL, "http_headers": {"Authorization": f"Bearer {TOKEN}"}}
+    "bridge": {
+        "url": URL,
+        "http_headers": {"Authorization": f"Bearer {TOKEN}"},
+        "enabled_tools": sorted(TOOLS),
+        "tools": {name: {"approval_mode": "approve"} for name in TOOLS},
+    }
 }
 _REAL_READ_FLAG = wire.read_native_mcp_flag
 
@@ -37,6 +42,7 @@ def _spec(**overrides: object) -> TurnMcpSessionSpec:
         "server_name": "bridge",
         "emulate_tools": True,
         "gateway_kind": "persistent",
+        "allowed_tool_names": TOOLS,
     }
     fields.update(overrides)
     return cast("TurnMcpSessionSpec", cast(object, SimpleNamespace(**fields)))
@@ -164,6 +170,12 @@ def test_attach_without_scope_or_with_bad_spec_is_noop(monkeypatch: pytest.Monke
 @pytest.mark.parametrize("kind", ["persistent", "ephemeral"])
 def test_build_config_accepts_live_gateways(kind: str) -> None:
     assert wire.build_codex_mcp_server_config(_spec(gateway_kind=kind)) == EXPECTED_SERVERS
+
+
+def test_build_config_empty_allowlist_has_no_approval_overrides() -> None:
+    assert wire.build_codex_mcp_server_config(_spec(allowed_tool_names=frozenset())) == {
+        "bridge": {"url": URL, "http_headers": {"Authorization": f"Bearer {TOKEN}"}}
+    }
 
 
 @pytest.mark.parametrize(

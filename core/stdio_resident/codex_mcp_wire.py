@@ -41,12 +41,15 @@ def build_codex_mcp_server_config(spec: TurnMcpSessionSpec) -> dict[str, object]
         return None
     if spec.gateway_kind not in _ALLOWED_GATEWAY_KINDS:
         return None
-    return {
-        spec.server_name: {
-            "url": spec.mcp_url,
-            "http_headers": {"Authorization": f"Bearer {spec.bearer_token}"},
-        }
+    entry: dict[str, object] = {
+        "url": spec.mcp_url,
+        "http_headers": {"Authorization": f"Bearer {spec.bearer_token}"},
     }
+    if spec.allowed_tool_names:
+        allowed = sorted(spec.allowed_tool_names)
+        entry["enabled_tools"] = allowed
+        entry["tools"] = {name: {"approval_mode": "approve"} for name in allowed}
+    return {spec.server_name: entry}
 
 
 def attach_codex_mcp_config(
