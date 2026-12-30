@@ -10,7 +10,9 @@ import zlib
 from collections.abc import Callable, Mapping
 from typing import Final, Protocol, cast
 
+from core.attempt_attribution import AttemptAttribution, build_attribution
 from core.context_overflow_wire import OVERFLOW_ERROR_CODE
+from core.refusal_log import emit_safe_log, format_precommit_refusal_line
 from core.route_attempts import RouteRefusal
 from core.runtime_env import env_bool
 from core.stdio_resident.resident_poll_slice import effective_pre_header_keepalive_enabled
@@ -119,7 +121,7 @@ def build_post_reserved_outcome(handler: object, exc: ResidentTurnError) -> Term
         if phase in (OperationPhase.TERMINAL, "TERMINAL")
         else TerminalOutcomeCode.SUBMISSION_UNKNOWN
     )
-    detail = sanitize_log_text(exc.response.message, extra_code=exc.response.code, max_chars=96)
+    detail = sanitize_log_text(exc.response.message, extra_code=exc.response.code)
     return resolve_outcome(code, operation_id=op_id, detail=detail)
 
 
@@ -205,43 +207,42 @@ def check_precommit_drain_refusal(
     )
 
 
-def _safe_exc_class(exc: BaseException) -> str:
-    name = type(exc).__name__
-    return name if name.isascii() and name.isidentifier() and len(name) <= 64 else "Exception"
-
-
-def _safe_precommit_reason(exc: ResidentTurnError, safe_code: str) -> str:
-    raw_msg = " ".join((exc.response.message or "").split())
-    return sanitize_log_text(raw_msg, extra_code=safe_code, max_chars=96) if raw_msg else ""
-
-
 def _log_precommit_refusal(
     exc: ResidentTurnError,
-    log_fn: Callable[[str], None] | None,
+    log_fn: Callable[..., object] | None,
     *,
     environ: Mapping[str, str] | None = None,
+    handler: object | None = None,
+    attribution: AttemptAttribution | None = None,
 ) -> None:
     if log_fn is None or not env_bool(os.environ if environ is None else environ, (PRECOMMIT_CODE_LOG_ENV,), True):
         return
+    if attribution is None and handler is not None:
+        attribution = build_attribution(
+            backend=getattr(handler, "_telemetry_backend", None) or getattr(handler, "_backend_id", None),
+            model=getattr(handler, "_telemetry_model", None) or getattr(handler, "_model_id", None),
+            request_id=getattr(handler, "_request_id", None),
+            slot_ref=getattr(handler, "_slot_ref", None),
+        )
     raw_code = exc.response.code or ""
-    safe_code = raw_code if _SAFE_CODE_RE.fullmatch(raw_code) else "unknown"
-    safe_exc_class = _safe_exc_class(exc.__cause__ if exc.__cause__ is not None else exc)
-    safe_reason = _safe_precommit_reason(exc, safe_code)
-    line = sanitize_log_text(
-        f"resident_precommit_refusal status={exc.status} code={safe_code} "
-        f"exc_class={safe_exc_class} reason={safe_reason!r}",
-        extra_code=safe_code,
+    body = exc.response.body
+    line = format_precommit_refusal_line(
+        status=exc.status,
+        code=raw_code if _SAFE_CODE_RE.fullmatch(raw_code) else "unknown",
+        exc_class=type(exc.__cause__ if exc.__cause__ is not None else exc).__name__,
+        raw_reason=exc.response.message or "",
+        attribution=attribution,
+        extra_body=body.decode(errors="replace") if isinstance(body, bytes) else body if isinstance(body, str) else "",
+        environ=environ,
     )
-    log_fn(line)
+    emit_safe_log(log_fn, line)
 
 
 def _record_resident_outcome(lease: _FailureLease, exc: ResidentTurnError) -> None:
-    if exc.response.code == OVERFLOW_ERROR_CODE:
-        discard = getattr(lease, "record_discard", None)
-        if callable(discard):
-            discard(OVERFLOW_ERROR_CODE)
-        return
-    lease.record_failure(exc)
+    if exc.response.code != OVERFLOW_ERROR_CODE:
+        lease.record_failure(exc)
+    elif callable(discard := getattr(lease, "record_discard", None)):
+        discard(OVERFLOW_ERROR_CODE)
 
 
 def handle_json_resident_error(
@@ -251,7 +252,7 @@ def handle_json_resident_error(
     log_fn: Callable[[str], None],
 ) -> None:
     if is_precommit(handler, live_sent=0):
-        _log_precommit_refusal(exc, log_fn)
+        _log_precommit_refusal(exc, log_fn, handler=handler)
         _record_resident_outcome(lease, exc)
         raise cli_resident_refusal(exc) from exc
     post_outcome = build_post_reserved_outcome(handler, exc)
@@ -293,13 +294,11 @@ def maybe_raise_sse_precommit_refusal(
 ) -> None:
     """Поднимает отказ для смены маршрута только до фазы RESERVED."""
     if isinstance(exc, ResidentTurnError) and is_precommit(handler, live_sent=live_sent):
-        if log_fn is None:
-            handler_log = getattr(handler, "log_message", None)
-            if callable(handler_log):
-                def _emit(msg: str) -> None:
-                    _ = handler_log(msg)
+        if log_fn is None and callable(handler_log := getattr(handler, "log_message", None)):
+            def _emit(msg: str) -> None:
+                emit_safe_log(handler_log, msg)
 
-                log_fn = _emit
-        _log_precommit_refusal(exc, log_fn)
+            log_fn = _emit
+        _log_precommit_refusal(exc, log_fn, handler=handler)
         _record_resident_outcome(lease, exc)
         raise cli_resident_refusal(exc) from exc

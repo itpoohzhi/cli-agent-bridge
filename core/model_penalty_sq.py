@@ -186,6 +186,31 @@ class ModelPenaltySQ:
             "last_error": last_outcome.value if last_outcome is not None and last_outcome != Outcome.SUCCESS else None,
         }
 
+    def admin_snapshot_entries(
+        self, runtime: SlidingQuarantineRuntime, now_s: float
+    ) -> tuple[list[dict[str, object]], dict[str, object]]:
+        """Снимает административный снимок карантина без изменения SQ-состояния."""
+        from core.quarantine_projection import build_sq_capacity_summary, project_sq_admin_entry
+
+        records, max_pairs = runtime.owner.snapshot_records_readonly()
+        non_live = sum(1 for r in records if r.state is not HealthState.LIVE)
+        cap = build_sq_capacity_summary(tracked_pairs=len(records), max_pairs=max_pairs, non_live_pairs=non_live)
+        respect = bool(getattr(getattr(runtime, "_config", None), "respect_quota_signal", True))
+        entries: list[dict[str, object]] = []
+        for rec in records:
+            effective_until = (max(rec.quarantine_until_s, rec.quota_hold_until_s, self._quota_expiry(rec.pair))
+                               if respect else rec.quarantine_until_s)
+            is_penalized = rec.state is not HealthState.LIVE or (respect and effective_until > now_s)
+            if is_penalized:
+                outcome = rec.last_outcome
+                entries.append(project_sq_admin_entry({
+                    "model": rec.pair.model_id, "fails": rec.consecutive_failures, "is_penalized": is_penalized,
+                    "remaining_cooldown": max(0.0, effective_until - now_s), "penalized_until": effective_until,
+                    "last_fail_at": 0.0, "last_error": outcome.value if outcome is not None and outcome != Outcome.SUCCESS else None,
+                }, now_s=now_s, state=rec.state.value, last_detail=str(getattr(rec, "last_detail", "") or ""),
+                    transport=rec.pair.transport_id, key=f"{rec.pair.model_id}|{rec.pair.transport_id}", probe_ready=None, engine="sq"))
+        return entries, cap
+
     def aggregate_model_status(
         self, runtime: SlidingQuarantineRuntime, model_id: str, model_entry: object
     ) -> dict[str, object]:
