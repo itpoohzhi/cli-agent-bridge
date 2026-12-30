@@ -130,6 +130,9 @@ class DefaultPoolStandby:
             policy_digest=policy_digest,
         )
 
+    def release_claimed(self, slot_id: str, *, success: bool = True) -> None:
+        self._runtime.release_claimed(slot_id, success=success)
+
     def submit_demand(
         self,
         profile_key: ProfileKey,
