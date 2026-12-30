@@ -135,9 +135,10 @@ def _thread_event_and_policy(ctx: Mapping[str, Any], zc: bool, native_enabled: b
     policy_fp, caller_promoted = "", False
     if suppress and not zc and not is_server_exec_plan(plan):
         eff_env = _suppression_env(eff_env)
-        params["config"] = params["suppression_config"] = build_codex_suppression_config(eff_env)
         mcp_plan, mcp_cfg = mcp_result if mcp_result is not None else resolve_native_mcp_turn(
             _mcp_env(ctx), suppress_tools=True, zero_canon=False, server_plan=False)
+        params["config"] = params["suppression_config"] = build_codex_suppression_config(
+            eff_env, native_mcp_enabled=(mcp_cfg is not None))
         caller_promoted, base_inst, dev_inst, policy_fp, dev_enforce = _resolve_suppression_bundle(
             ctx, params, eff_env, native_enabled, mcp_plan=mcp_plan)
         params["base_instructions"], params["developer_instructions"] = base_inst, dev_inst

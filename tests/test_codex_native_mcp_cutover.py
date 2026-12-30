@@ -262,6 +262,22 @@ def test_fsm_admits_allowed_mcp_blocks_elicitation_foreign_and_strips_untrusted_
                and "builtin_tool_event_forbidden" in repr(effect.payload) for effect in effects)
 
 
+def test_code_mode_host_follows_native_mcp_flag() -> None:
+    from typing import cast
+
+    from core.stdio_resident import codex_tool_suppression as suppression
+
+    for enabled, setting in ((False, "features.code_mode_host=false"), (True, "features.code_mode_host=true")):
+        disabled = suppression.disabled_suppression_features(native_mcp_enabled=enabled)
+        config = suppression.build_codex_suppression_config(native_mcp_enabled=enabled)
+        features = cast(dict[str, bool], config["features"])
+        args = suppression.build_codex_suppression_cli_args(native_mcp_enabled=enabled)
+        assert ("code_mode_host" in disabled) is not enabled
+        assert features["code_mode_host"] is enabled
+        assert setting in args
+        assert all(features[name] is False for name in ("code_mode", "code_mode_only", "shell_tool"))
+
+
 @pytest.mark.parametrize("kind", TOOL_ITEMS)
 def test_fsm_rejects_other_10_tool_items_on_active_mcp_turn(kind: str) -> None:
     state, effects = fsm.transition(_active_turn(), fsm.ProtocolEvent(fsm.EventKind.SERVER_FRAME, {

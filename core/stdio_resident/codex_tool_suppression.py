@@ -63,28 +63,49 @@ def resolve_suppression_developer_instructions(env: Mapping[str, str] | None = N
     return resolve_developer_instructions(SUPPRESSION_DEVELOPER_INSTRUCTIONS, env)
 
 
-def disabled_suppression_features(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+def _native_mcp_host_enabled(env: Mapping[str, str] | None, native_mcp_enabled: bool | None) -> bool:
+    if native_mcp_enabled is not None:
+        return native_mcp_enabled
+    from core.stdio_resident.codex_mcp_wire import read_native_mcp_flag
+
+    return read_native_mcp_flag(env)
+
+
+def disabled_suppression_features(env: Mapping[str, str] | None = None, *,
+                                  native_mcp_enabled: bool | None = None) -> tuple[str, ...]:
     extra = _LEGACY_DISABLED_FEATURES if use_legacy_suppression_policy(env) else EXTRA_DISABLED_FEATURES
-    return tuple(dict.fromkeys((*resolve_disabled_features(env), *extra)))
+    disabled = dict.fromkeys((*resolve_disabled_features(env), *extra))
+    if _native_mcp_host_enabled(env, native_mcp_enabled):
+        disabled.pop("code_mode_host", None)
+    return tuple(disabled)
 
 
-def build_codex_suppression_config(env: Mapping[str, str] | None = None) -> dict[str, object]:
+def build_codex_suppression_config(env: Mapping[str, str] | None = None, *,
+                                   native_mcp_enabled: bool | None = None) -> dict[str, object]:
     """Создаёт независимую конфигурацию для каждого потока."""
+    host = _native_mcp_host_enabled(env, native_mcp_enabled)
+    features = {name: False for name in disabled_suppression_features(env, native_mcp_enabled=host)}
+    if host:
+        features["code_mode_host"] = True
     return {
         **SUPPRESSION_SLIM_CONFIG,
-        "features": {name: False for name in disabled_suppression_features(env)},
+        "features": features,
         "agents": {"enabled": False},
         "web_search": "disabled",
         "tools": {name: {"enabled": False} for name in SUPPRESSION_DISABLED_TOOLS},
     }
 
 
-def build_codex_suppression_cli_args(env: Mapping[str, str] | None = None) -> list[str]:
+def build_codex_suppression_cli_args(env: Mapping[str, str] | None = None, *,
+                                     native_mcp_enabled: bool | None = None) -> list[str]:
+    host = _native_mcp_host_enabled(env, native_mcp_enabled)
     args: list[str] = []
     for key, val in SUPPRESSION_SLIM_CONFIG.items():
         args.extend(("-c", f"{key}={'true' if val else 'false'}"))
-    for name in disabled_suppression_features(env):
+    for name in disabled_suppression_features(env, native_mcp_enabled=host):
         args.extend(("-c", f"features.{name}=false"))
+    if host:
+        args.extend(("-c", "features.code_mode_host=true"))
     args.extend(("-c", "agents.enabled=false", "-c", 'web_search="disabled"'))
     for name in SUPPRESSION_DISABLED_TOOLS:
         args.extend(("-c", f"tools.{name}.enabled=false"))
@@ -136,6 +157,8 @@ def build_codex_turn_options(base_options: Mapping[str, Any], envelope: Any) -> 
         raw_args: object = base_options.get("cli_args")
         args = list(cast(Sequence[object], raw_args)) if isinstance(raw_args, (list, tuple)) else []
         _validate_turn_posture(base_options, args)
-        args.extend(build_codex_suppression_cli_args())
+        args.extend(build_codex_suppression_cli_args(
+            env=base_options["env"] if isinstance(base_options.get("env"), Mapping) else None
+        ))
         options["cli_args"] = args
     return options
