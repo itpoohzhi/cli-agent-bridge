@@ -88,13 +88,14 @@ class _McpHandler(BaseHTTPRequestHandler):
     @override
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
-    def _write(self, status: int, body: bytes | None = None) -> None:
+    def _write(self, status: int, body: bytes | None = None, *, allow: str | None = None) -> None:
         self.send_response(status)
-        if body is None:
-            self.send_header("Content-Length", "0")
-        else:
+        if allow is not None:
+            self.send_header("Allow", allow)
+        if body is not None:
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+        if status != 204:
+            self.send_header("Content-Length", str(len(body or b"")))
         self.send_header("Connection", "close")
         self.end_headers()
         if body is not None:
@@ -119,8 +120,13 @@ class _McpHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "invalid json payload"})
             return None
         return cast(dict[str, object], parsed)
+    def do_GET(self) -> None:  # noqa: N802
+        self._write(405, allow="POST, DELETE")
+    def do_DELETE(self) -> None:  # noqa: N802
+        ok, status = self.owner.verify_auth(self.path, self.headers.get("Authorization"))
+        self._write(204 if ok else status)
     def do_POST(self) -> None:  # noqa: N802
-        self.owner.begin_request()
+        sess = self.owner.begin_request()
         try:
             ok, status = self.owner.verify_auth(self.path, self.headers.get("Authorization"))
             if not ok:
@@ -129,18 +135,13 @@ class _McpHandler(BaseHTTPRequestHandler):
             payload = self._payload()
             if payload is None:
                 return
-            sess = self.owner.session
             if sess is None:
                 s, b = self.owner.handle_unbound_rpc(payload)
-                if b is None:
-                    self._write(s)
-                else:
-                    self._json(s, b)
+                self._write(s) if b is None else self._json(s, b)
                 return
             resp = sess.handle_rpc_request(payload)
-            if resp.captured_tool_call:
-                self.owner.captured_event.set()
-                _ = self.owner.wait_for_release()
+            if resp.captured_tool_call and (rel := self.owner.signal_captured(sess)) is not None:
+                _ = rel.wait(timeout=self.owner.cancel_wait_s)
             self._write(resp.http_status) if resp.body is None else self._json(resp.http_status, cast(Mapping[str, object], resp.body))
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             # Client closed its loopback connection (e.g. after turn/cancel): not an error.
@@ -173,36 +174,28 @@ class McpLoopbackServer:
         self._thread: threading.Thread | None = None
         self._port: int = 0
     @property
-    def session(self) -> McpToolCaptureSession | None:
-        return self._active_capture
+    def session(self) -> McpToolCaptureSession | None: return self._active_capture
     @property
-    def gateway_epoch(self) -> int:
-        return self._gateway_epoch
+    def gateway_epoch(self) -> int: return self._gateway_epoch
     @property
-    def auth_spec(self) -> McpToolCaptureSpec:
-        return self._auth_spec
+    def auth_spec(self) -> McpToolCaptureSpec: return self._auth_spec
     @property
-    def anomalous(self) -> bool:
-        return self._anomalous
+    def anomalous(self) -> bool: return self._anomalous
     @property
-    def inflight_requests(self) -> int:
-        return self._inflight
+    def inflight_requests(self) -> int: return self._inflight
     @property
-    def cancel_wait_s(self) -> float:
-        return self._cancel_wait_s
+    def cancel_wait_s(self) -> float: return self._cancel_wait_s
     @property
-    def max_request_bytes(self) -> int:
-        return self._max_request_bytes
+    def max_request_bytes(self) -> int: return self._max_request_bytes
     @property
-    def port(self) -> int:
-        return self._port
+    def port(self) -> int: return self._port
     @property
-    def url(self) -> str:
-        return f"http://127.0.0.1:{self._port}{self._auth_spec.capability_path}"
+    def url(self) -> str: return f"http://127.0.0.1:{self._port}{self._auth_spec.capability_path}"
     @property
-    def captured_event(self) -> threading.Event:
-        return self._captured_event
-    def release_turn(self) -> None: self._release_event.set()
+    def captured_event(self) -> threading.Event: return self._captured_event
+    def release_turn(self) -> None:
+        with self._lock:
+            self._release_event.set()
     def release(self) -> None: self.release_turn()
     def wait_for_release(self) -> bool:
         """Wait for release signal up to cancel_wait_s."""
@@ -224,8 +217,8 @@ class McpLoopbackServer:
         return self
     def close(self) -> None:
         """Idempotently release barriers, shut down HTTP server, and join thread."""
-        self._release_event.set()
         with self._lock:
+            self._release_event.set()
             httpd, thread = self._httpd, self._thread
             self._httpd, self._thread = None, None
         if httpd is not None:
@@ -235,19 +228,18 @@ class McpLoopbackServer:
         if thread is not None:
             with suppress(Exception):
                 thread.join(timeout=2.0)
-    def __enter__(self) -> McpLoopbackServer:
-        return self.start()
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
+    def __enter__(self) -> McpLoopbackServer: return self.start()
+    def __exit__(self, *_exc: object) -> None: self.close()
     @override
     def __repr__(self) -> str:
         return f"McpLoopbackServer(port={self._port}, server_name={self._auth_spec.server_name!r}, url=<redacted>)"
-    def begin_request(self) -> None:
-        """Increment inflight counter (handler entry)."""
+    def begin_request(self) -> McpToolCaptureSession | None:
+        """Increment inflight counter and return the session bound at admission."""
         with self._lock:
             self._inflight += 1
             if self._inflight == 1:
                 self._inflight_zero.clear()
+            return self._active_capture
     def end_request(self) -> None:
         """Decrement inflight counter (handler exit)."""
         with self._lock:
@@ -280,15 +272,24 @@ class McpLoopbackServer:
         if method == "tools/list":
             return (200, {"jsonrpc": "2.0", "id": pid, "result": {"tools": []}})
         return (200, {"jsonrpc": "2.0", "id": pid, "error": {"code": -32601, "message": "method not found"}})
-    def swap_session(self, new_session: McpToolCaptureSession | None) -> None:
-        """Atomically replace (or clear) the bound turn capture session."""
+    def signal_captured(self, sess: McpToolCaptureSession) -> threading.Event | None:
+        """Wake the turn waiter if sess is still bound; return that turn's own release event."""
         with self._lock:
+            if self._active_capture is not sess:
+                return None
+            self._captured_event.set()
+            return self._release_event
+    def swap_session(self, new_session: McpToolCaptureSession | None) -> None:
+        """Atomically unblock and close the previous turn, then bind (or clear) the session."""
+        with self._lock:
+            old = self._active_capture
+            self._release_event.set()
+            if old is not None and old is not new_session:
+                old.close_turn()
             self._active_capture = new_session
             if new_session is not None:
                 self._captured_event.clear()
-                self._release_event.clear()
-            else:
-                self._release_event.set()
+                self._release_event = threading.Event()
     def wait_inflight_zero(self, timeout_s: float) -> bool:
         """Wait until no HTTP handlers are in flight."""
         return self._inflight_zero.wait(timeout=max(0.0, timeout_s))

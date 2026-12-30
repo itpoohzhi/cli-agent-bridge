@@ -19,6 +19,7 @@ from core.stdio_resident.codex_commentary_policy import (
     select_commentary_tracker,
 )
 from core.stdio_resident.codex_fast_flag_store import read_live_fast_flag
+from core.stdio_resident.codex_mcp_wire import attach_codex_mcp_config
 from core.stdio_resident.codex_protocol_fsm import EffectKind, EventKind, ProtocolEvent, ProtocolPhase, ProtocolState
 from core.stdio_resident.codex_reasoning_summary import enrich_reasoning_summary_params
 from core.stdio_resident.codex_service_tier import effective_env_for_service_tier, enrich_service_tier_params
@@ -153,6 +154,7 @@ def _thread_event_and_policy(ctx: Mapping[str, Any], zc: bool, native_enabled: b
         _ = params.setdefault("base_instructions", base_inst)
         _ = params.setdefault("developer_instructions", dev_inst)
         params["native_system_enabled"], params["developer_instructions_enforce"] = caller_promoted, dev_enforce
+        _ = attach_codex_mcp_config(params, ChainMap(dict(ctx_env), os.environ) if ctx_env is not None else eff_env)
     if is_server_exec_plan(plan) and not zc and isinstance(plan, ExecPlan):
         params["cwd"] = plan.canonical_cwd or params.get("cwd")
     return ProtocolEvent(EventKind.START_THREAD, params, flag_state=flag_state), policy_fp, caller_promoted

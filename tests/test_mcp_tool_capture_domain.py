@@ -79,9 +79,9 @@ def test_ping_returns_empty_result() -> None:
 
 
 def test_unknown_method_returns_32601() -> None:
-    body = _body(_session(), {"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
+    body = _body(_session(), {"jsonrpc": "2.0", "id": 3, "method": "unknown/method"})
     assert body["error"]["code"] == -32601
-    assert "method not found: resources/list" in body["error"]["message"]
+    assert "method not found: unknown/method" in body["error"]["message"]
 
 
 def test_invalid_jsonrpc_and_method_return_32600() -> None:

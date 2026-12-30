@@ -113,6 +113,8 @@ def openai_schemas_to_mcp_tools(tool_schemas: Mapping[str, Any]) -> list[dict[st
         name = str(fn.get("name") or key)
         desc = str(fn.get("description") or "")
         params_map = _as_mapping(fn.get("parameters") or fn.get("inputSchema"))
+        if params_map is None and ("properties" in fn or fn.get("type") == "object"):
+            params_map = {k: v for k, v in fn.items() if k not in {"name", "description"}}
         schema: dict[str, Any] = _thaw_json_value(params_map) if params_map is not None else {}
         if "type" not in schema:
             schema["type"] = "object"
@@ -162,6 +164,7 @@ class McpToolCaptureSession:
         self._lock: threading.Lock = threading.Lock()
         self._captured_calls: list[dict[str, Any]] = []
         self._seen_methods: set[str] = set()
+        self._closed: bool = False
 
     @property
     def spec(self) -> McpToolCaptureSpec:
@@ -199,6 +202,10 @@ class McpToolCaptureSession:
             if self._spec.tool_mode is ToolMode.EMULATE:
                 tools = openai_schemas_to_mcp_tools(self._spec.tool_schemas)
             return McpRpcResponse(200, _rpc_ok(req_id, {"tools": tools}))
+        if method == "resources/list":
+            return McpRpcResponse(200, _rpc_ok(req_id, {"resources": []}))
+        if method == "resources/templates/list":
+            return McpRpcResponse(200, _rpc_ok(req_id, {"resourceTemplates": []}))
         if method == "tools/call":
             params = _as_mapping(payload.get("params"))
             if params is None:
@@ -226,6 +233,8 @@ class McpToolCaptureSession:
                 return McpRpcResponse(200, _rpc_err(req_id, -32602,
                     f"missing required arguments: {', '.join(missing)}"))
         with self._lock:
+            if self._closed:
+                return McpRpcResponse(200, _rpc_err(req_id, -32000, "turn capture session closed"))
             if len(self._captured_calls) >= self._spec.max_calls:
                 return McpRpcResponse(200, _rpc_err(req_id, -32002, "tool capture limit exceeded"))
             idx = len(self._captured_calls)
@@ -247,6 +256,11 @@ class McpToolCaptureSession:
     def seen_methods(self) -> frozenset[str]:
         with self._lock:
             return frozenset(self._seen_methods)
+
+    def close_turn(self) -> None:
+        """Закрывает ход: последующие tools/call отклоняются, снимок остаётся доступен."""
+        with self._lock:
+            self._closed = True
 
     def reset(self) -> None:
         with self._lock:

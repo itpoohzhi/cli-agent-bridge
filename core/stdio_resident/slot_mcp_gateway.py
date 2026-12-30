@@ -198,10 +198,12 @@ def build_or_reuse_turn_mcp_context(
         if suppress_on:
             return (None, None, TurnMcpSessionSpec(suppress_host_tools=True, emulate_tools=True, clean_cli_home=clean_on, gateway_kind="none", gateway_epoch=0), None)
         return (None, None, None, None)
+    is_zc = is_zero_canon_envelope(envelope) or bool(ctx.get("is_zero_canon", False))
+    if is_zc:
+        return (None, None, None, None)
     cfg_eff = cfg if cfg is not None else StdioPoolConfig.from_env()
     digest = compute_tool_schemas_digest(schemas)
     sess = McpToolCaptureSession(McpToolCaptureSpec.create(schemas, tool_mode=ToolMode.EMULATE))
-    is_zc = is_zero_canon_envelope(envelope) or bool(ctx.get("is_zero_canon", False))
     ctx_ov = ctx.get("persistent_mcp_gateway_enabled")
     cfg_val = getattr(cfg, "persistent_mcp_gateway_enabled", None) if cfg is not None else None
     inputs = GatewayPolicyInputs(is_zero_canon=is_zc, ctx_override=None if ctx_ov is None else bool(ctx_ov), cfg_value=None if cfg_val is None else bool(cfg_val), cfg_is_frozen_pool=isinstance(cfg, StdioPoolConfig))

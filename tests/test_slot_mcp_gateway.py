@@ -169,18 +169,16 @@ class TestSlotMcpGateway(unittest.TestCase):
         self.assertIsNone(seq)
         srv.close()
 
-    def test_build_or_reuse_zero_canon_forces_ephemeral(self) -> None:
+    def test_build_or_reuse_zero_canon_refuses_mcp_server(self) -> None:
         schemas = _make_schemas()
         cfg = _FakeCfg(persistent=True)
         ctx = {"mcp_on": True, "suppress_host_tools": False, "clean_cli_home": False, "mcp_config": cfg, "is_zero_canon": True}
         env = _FakeEnvelope(schemas, is_zero_canon=True, review_profile="zero-strict")
         srv, sess, spec, seq = build_or_reuse_turn_mcp_context(env, ctx, self.handle, self.registry)
-        self.assertIsNotNone(srv)
-        self.assertIsNotNone(sess)
-        self.assertIsNotNone(spec)
-        self.assertFalse(spec.persistent_gateway)
+        self.assertIsNone(srv)
+        self.assertIsNone(sess)
+        self.assertIsNone(spec)
         self.assertIsNone(seq)
-        srv.close()
 
     def test_is_zero_canon_envelope(self) -> None:
         self.assertTrue(is_zero_canon_envelope(_FakeEnvelope({}, is_zero_canon=True)))
