@@ -262,20 +262,31 @@ def test_fsm_admits_allowed_mcp_blocks_elicitation_foreign_and_strips_untrusted_
                and "builtin_tool_event_forbidden" in repr(effect.payload) for effect in effects)
 
 
-def test_code_mode_host_follows_native_mcp_flag() -> None:
+def test_code_mode_host_follows_native_mcp_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
     from typing import cast
+    from core.exec_profile_codex_context import _thread_event_and_policy  # pyright: ignore[reportPrivateUsage]
+    from core.stdio_resident.codex_tool_suppression import build_codex_turn_options
 
-    from core.stdio_resident import codex_tool_suppression as suppression
-
-    for enabled, setting in ((False, "features.code_mode_host=false"), (True, "features.code_mode_host=true")):
-        disabled = suppression.disabled_suppression_features(native_mcp_enabled=enabled)
-        config = suppression.build_codex_suppression_config(native_mcp_enabled=enabled)
-        features = cast(dict[str, bool], config["features"])
-        args = suppression.build_codex_suppression_cli_args(native_mcp_enabled=enabled)
-        assert ("code_mode_host" in disabled) is not enabled
-        assert features["code_mode_host"] is enabled
-        assert setting in args
-        assert all(features[name] is False for name in ("code_mode", "code_mode_only", "shell_tool"))
+    flag = "BRIDGE_CODEX_NATIVE_MCP_ENABLED"
+    monkeypatch.setattr("core.stdio_resident.gateway_policy.read_config_snapshot", lambda _p: {})
+    envelope = SimpleNamespace(zero_canon=False, review_profile="", slot_profile="tools-suppressed", identity=SimpleNamespace(zero_canon=False))
+    zc_envelope = SimpleNamespace(zero_canon=True, review_profile="", slot_profile="tools-suppressed", identity=SimpleNamespace(zero_canon=True))
+    opts_on = cast(list[str], build_codex_turn_options({"env": {flag: "true"}}, envelope)["cli_args"])
+    opts_off = cast(list[str], build_codex_turn_options({"env": {flag: "false"}}, envelope)["cli_args"])
+    opts_zc = build_codex_turn_options({"env": {flag: "true"}}, zc_envelope).get("cli_args", ())
+    assert {"features.code_mode_host=true", "features.code_mode=false", "features.shell_tool=false"} <= set(opts_on)
+    assert "features.code_mode_host=false" in opts_off and "features.code_mode_host=true" not in opts_zc
+    with TurnWireSessionScope.bind(_spec()):
+        for raw, enabled in (("true", True), ("false", False)):
+            ev, _, _ = _thread_event_and_policy({"env": {flag: raw}, "suppress_builtin_tools": True}, False)
+            cfg = cast(dict[str, Any], ev.payload["config"])
+            features = cast(dict[str, bool], cfg["features"])
+            assert features["code_mode_host"] is enabled and features["code_mode"] is False
+            assert ("mcp_servers" in cfg) is enabled
+        monkeypatch.setattr("core.stdio_resident.gateway_policy.read_config_snapshot", lambda _p: {flag: True})
+        ev_cached, _, _ = _thread_event_and_policy({"env": {flag: "true"}, "suppress_builtin_tools": True}, False, mcp_result=(wire.NativeMcpTurnPlan(False, None), None))
+        assert cast(dict[str, bool], cast(dict[str, Any], ev_cached.payload["config"])["features"])["code_mode_host"] is False
 
 
 @pytest.mark.parametrize("kind", TOOL_ITEMS)
