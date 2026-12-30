@@ -112,6 +112,12 @@ def _redact_server(server: object) -> object:
     if not isinstance(server, Mapping):
         return server
     out: dict[str, object] = dict(cast(Mapping[str, object], server))
+    url = out.get("url")
+    if isinstance(url, str):
+        from urllib.parse import urlsplit
+
+        p = urlsplit(url)
+        out["url"] = f"{p.scheme}://{p.netloc}/<redacted>" if p.scheme and p.netloc else _REDACTED
     headers = out.get("http_headers")
     if isinstance(headers, Mapping):
         out["http_headers"] = {

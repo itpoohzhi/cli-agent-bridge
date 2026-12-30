@@ -251,6 +251,25 @@ def test_turn_notification_blocks_elicitation() -> None:
     )
 
 
+@pytest.mark.parametrize("params", [{"threadId": "th-1", "turnId": "t-1"}, {}])
+def test_transition_rejects_elicitation_server_request_with_error_reply(params: dict[str, object]) -> None:
+    from core.stdio_resident import codex_protocol_fsm as fsm
+
+    state = fsm.ProtocolState(
+        phase=fsm.ProtocolPhase.TURN_ACTIVE, thread_id="th-1", turn_id="t-1", suppress_tools=True, zero_canon=False
+    )
+    method = "mcpServer/elicitation/request"
+    frame: dict[str, object] = {"jsonrpc": "2.0", "id": 99, "method": method, "params": params}
+    _, effects = fsm.transition(state, fsm.ProtocolEvent(fsm.EventKind.SERVER_FRAME, frame))
+
+    error = {"code": -32001, "message": "elicitation disabled"}
+    blocked = {"kind": "suppressed_native_tool_blocked", "blocked_method": method, "blocked_native_tool": True}
+    assert tuple(effects) == (
+        fsm.ProtocolEffect(fsm.EffectKind.SEND_FRAME, {"jsonrpc": "2.0", "id": 99, "error": error}),
+        fsm.ProtocolEffect(fsm.EffectKind.EMIT_PROGRESS, {**blocked, "thread_id": "th-1", "turn_id": "t-1"}),
+    )
+
+
 def test_attach_logs_redacted_bearer(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     monkeypatch.setattr(wire, "read_native_mcp_flag", lambda _env: True)
     params: dict[str, object] = {}
@@ -260,6 +279,7 @@ def test_attach_logs_redacted_bearer(monkeypatch: pytest.MonkeyPatch, caplog: py
     assert "codex_mcp_attached:" in caplog.text
     assert "<REDACTED>" in caplog.text
     assert TOKEN not in caplog.text
+    assert "/<redacted>" in caplog.text and URL not in caplog.text
     assert params["config"] == {"mcp_servers": EXPECTED_SERVERS}
 
 
@@ -267,7 +287,8 @@ def test_attach_logs_redacted_bearer(monkeypatch: pytest.MonkeyPatch, caplog: py
 def test_redact_hides_authorization_without_mutation(header: str) -> None:
     headers = {header: f"Bearer {TOKEN}", "X-Trace": "1"}
     cfg: dict[str, object] = {"k": 1, "mcp_servers": {"bridge": {"url": URL, "http_headers": headers}}}
-    expected = {"url": URL, "http_headers": {header: "<REDACTED>", "X-Trace": "1"}}
+    redacted_url = "/".join(URL.split("/")[:3]) + "/<redacted>"
+    expected = {"url": redacted_url, "http_headers": {header: "<REDACTED>", "X-Trace": "1"}}
     assert wire.redact_mcp_config(cfg) == {"k": 1, "mcp_servers": {"bridge": expected}}
     assert headers[header] == f"Bearer {TOKEN}"
     assert wire.redact_mcp_config({"k": 1}) == {"k": 1}

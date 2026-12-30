@@ -328,9 +328,7 @@ def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap) -> Transiti
         return _on_delta(s, _DELTAS[method], p)
     if method in _ACTIVITY_METHODS:
         return _on_activity(s, method, p)
-    if method == "error":
-        if p.get("threadId") not in (None, s.thread_id):
-            return s, ()
+    if method == "error" and p.get("threadId") in (None, s.thread_id):
         msg = _err(p.get("error"), "upstream err")
         if is_context_overflow_text(msg):
             return _fail(s, OVERFLOW_ERROR_CODE, msg)
@@ -348,6 +346,8 @@ def _on_turn_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
     if "id" in frame and ("result" in frame or "error" in frame):
         return _on_turn_response(s, frame)
     method = _str(frame.get("method"))
+    if "id" in frame and s.suppress_tools and not s.zero_canon and cmw.is_forbidden_elicitation_method(method):
+        return s, (ProtocolEffect(EffectKind.SEND_FRAME, {"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32001, "message": "elicitation disabled"}}), ProtocolEffect(EffectKind.EMIT_PROGRESS, {"kind": "suppressed_native_tool_blocked", "blocked_method": method, "blocked_native_tool": True, "thread_id": s.thread_id, "turn_id": s.turn_id}))
     return _on_turn_notification(s, method, _as_map(frame.get("params")) or {}) if method is not None else (s, ())
 
 
