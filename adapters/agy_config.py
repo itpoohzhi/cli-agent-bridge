@@ -12,7 +12,7 @@ import math
 import os
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Final, cast
@@ -22,8 +22,9 @@ from core.agy_dynamic_config_path import (
     AGY_DYNAMIC_CONFIG_ENV as AGY_DYNAMIC_CONFIG_ENV, resolve_agy_dynamic_config_path,
 )
 from core.backend_adapter import is_bridge_secret_name
-from core.lossless_chunk_framing import is_chunk_framing_enabled
-from core.lossless_contracts import LosslessLimits, resolve_lossless_limits
+from core.lossless_config_policy import LosslessConfigError, is_strict_rollout_enabled
+from core.lossless_config_runtime import LosslessRuntimeConfig, resolve_lossless_runtime_config
+from core.lossless_contracts import LosslessLimits
 
 __all__ = [
     "AGY_DYNAMIC_CONFIG_ENV", "P12_DYNAMIC_FLAGS_ENV", "AgyConfigCategory",
@@ -94,6 +95,11 @@ class AgyConfigSnapshot:
     resident: AgyResidentConfig = field(default_factory=AgyResidentConfig)
     lossless: LosslessLimits = field(default_factory=LosslessLimits)
     chunk_framing_enabled: bool = True
+    lossless_config_revision: str = ""
+    lossless_strict_rollout_enabled: bool = False
+    lossless_ready: bool = True
+    lossless_error: str = ""
+    lossless_max_chunks_source: str = "default"
 
 @dataclass(frozen=True, slots=True)
 class ReloadOutcome:
@@ -251,33 +257,6 @@ def _resolve_timeouts(
         result[field_name] = _resolve_float(agy_data, env, field_name, env_name, default_val)
     return result
 
-@dataclass(frozen=True, slots=True)
-class LosslessRuntimeConfig:
-    """Типизированный результат резолва lossless-домена одного снимка."""
-
-    lossless: LosslessLimits
-    chunk_framing_enabled: bool
-
-
-def _resolve_chunk_framing(
-    agy_data: Mapping[str, object] | None, env: Mapping[str, str]
-) -> bool:
-    """AGY dynamic config JSON > startup env > default True (RATCHET-CONFIGSPLIT-001)."""
-    if agy_data is not None and "chunk_framing_enabled" in agy_data:
-        return _as_bool(agy_data, "chunk_framing_enabled", True)
-    return is_chunk_framing_enabled(env)
-
-
-def _resolve_lossless(
-    agy_data: Mapping[str, object] | None, env: Mapping[str, str]
-) -> LosslessRuntimeConfig:
-    """Резолвит lossless-лимиты и framed-флаг: AGY dynamic config > startup env > default."""
-    return LosslessRuntimeConfig(
-        lossless=resolve_lossless_limits(env, agy_data),
-        chunk_framing_enabled=_resolve_chunk_framing(agy_data, env),
-    )
-
-
 class AgyConfigResolver:
     """Потокобезопасный держатель ревизируемого `AgyConfigSnapshot` адаптера `agy`."""
     _startup_env: dict[str, str]
@@ -288,9 +267,8 @@ class AgyConfigResolver:
     _defaults: AgyConfigSnapshot
 
     def __init__(self, release_root: Path, env: Mapping[str, str] | None = None) -> None:
-        """Строит снимок ревизии 1 из startup env + валидных AGY/P12 файлов, иначе defaults."""
-        source_env = dict(os.environ if env is None else env)
-        self._startup_env = _scrub_secrets(source_env)
+        """Строит снимок ревизии 1 из startup env + валидных AGY/P12 файлов, иначе fallback."""
+        self._startup_env = _scrub_secrets(dict(os.environ if env is None else env))
         self._dynamic_config_path = resolve_agy_dynamic_config_path(release_root, self._startup_env)
         self._p12_flags_path = _resolve_p12_path(self._startup_env)
         self._lock = threading.Lock()
@@ -299,20 +277,33 @@ class AgyConfigResolver:
             revision=1, dynamic_config_path=self._dynamic_config_path,
             p12_flags_path=self._p12_flags_path, resident=resident_cfg,
         )
+        agy_data: dict[str, object] | None = None
         try:
             agy_data, p12_data = self._read_domain_files()
             self._snapshot = self._compose_snapshot(
                 1, agy_data, p12_data, base=defaults, resident=resident_cfg
             )
+        except ValueError as exc:
+            self._snapshot = self._init_fallback(defaults, resident_cfg, agy_data, exc)
+
+    def _init_fallback(
+        self, defaults: AgyConfigSnapshot, resident: AgyResidentConfig,
+        agy_data: Mapping[str, object] | None, exc: ValueError,
+    ) -> AgyConfigSnapshot:
+        """Fail-closed при strict rollout; иначе env-only fallback для обратной совместимости."""
+        try:
+            strict = is_strict_rollout_enabled(self._startup_env, agy_data)
+        except (LosslessConfigError, ValueError) as flag_exc:
+            return replace(defaults, lossless_ready=False, lossless_error=str(flag_exc))
+        if strict:
+            return replace(
+                defaults, lossless_strict_rollout_enabled=True,
+                lossless_ready=False, lossless_error=str(exc),
+            )
+        try:
+            return self._compose_snapshot(1, None, None, base=defaults, resident=resident)
         except ValueError:
-            try:
-                # Битый AGY/P12 JSON: env-only резолв без файлов, чтобы не терять
-                # startup-override владельца (прежний путь `defaults` опускал их).
-                self._snapshot = self._compose_snapshot(
-                    1, None, None, base=defaults, resident=resident_cfg
-                )
-            except ValueError:
-                self._snapshot = defaults
+            return defaults
 
     def _compose_snapshot(
         self, revision: int, agy_data: Mapping[str, object] | None,
@@ -322,12 +313,15 @@ class AgyConfigResolver:
         """Собирает снимок ревизии: валидный файл > startup env > default."""
         fields = _resolve_counts_flags(agy_data, p12_data, self._startup_env, base)
         timeouts = _resolve_timeouts(agy_data, self._startup_env, base)
-        lossless_cfg = _resolve_lossless(agy_data, self._startup_env)
+        lc = resolve_lossless_runtime_config(agy_data, self._startup_env)
         return AgyConfigSnapshot(
             revision=revision, dynamic_config_path=self._dynamic_config_path,
             p12_flags_path=self._p12_flags_path, resident=resident,
-            lossless=lossless_cfg.lossless,
-            chunk_framing_enabled=lossless_cfg.chunk_framing_enabled,
+            lossless=lc.lossless, chunk_framing_enabled=lc.chunk_framing_enabled,
+            lossless_config_revision=lc.config_revision,
+            lossless_strict_rollout_enabled=lc.strict_rollout_enabled,
+            lossless_ready=lc.ready, lossless_error=lc.error,
+            lossless_max_chunks_source=lc.max_chunks_source,
             **fields, **timeouts,
         )
 
