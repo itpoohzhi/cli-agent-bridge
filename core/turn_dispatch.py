@@ -227,10 +227,10 @@ def _turn_telemetry(
 def _check_capacity_revision(handler: Any, ctx: dict[str, Any]) -> dict[str, Any] | None:
     if not is_bounded_lossless_transfer_enabled(os.environ):
         return None
-    expected_rev = extract_expected_capacity_revision(getattr(handler, "headers", None))
-    actual_rev = str(ctx.get("capacity_revision") or "")
-    if expected_rev and actual_rev and expected_rev != actual_rev:
-        return {"state": "capacity_revision_changed", "rc": 1, "http_status": 412, "error_kind": "capacity_revision_changed", "text": "", "usage": {}, "result": {}, "err": f"capacity revision changed: expected {expected_rev}, actual {actual_rev}", "tool_calls": [], "events": []}
+    expected_rev, actual_rev = extract_expected_capacity_revision(getattr(handler, "headers", None)), str(ctx.get("capacity_revision") or "")
+    if expected_rev and expected_rev != actual_rev:
+        actual_label = actual_rev or "missing"
+        return {"state": "capacity_revision_changed", "rc": 1, "http_status": 412, "error_kind": "capacity_revision_changed", "text": "", "usage": {}, "result": {}, "err": f"capacity revision changed: expected {expected_rev}, actual {actual_label}", "tool_calls": [], "events": []}
     return None
 
 

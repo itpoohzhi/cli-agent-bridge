@@ -487,3 +487,73 @@ def test_valid_strict_agy_with_corrupt_p12_fails_closed(tmp_path: Path) -> None:
     assert snap.lossless_strict_rollout_enabled is True
     assert snap.lossless_ready is False
     assert snap.lossless_error
+
+
+def test_keepalive_new_lease_records_terminal_per_request(monkeypatch) -> None:
+    from core.http_error_boundary import (
+        RESIDENT_HTTP_BOUNDARY_ENV,
+        handle_resident_json_request_error,
+    )
+    from core.resident_identity import ResidentRequestError
+
+    monkeypatch.setenv(RESIDENT_HTTP_BOUNDARY_ENV, "1")
+
+    class _KeepAliveHandler:
+        def __init__(self) -> None:
+            self.headers: object = {}
+            self._headers_already_sent = False
+            self._response_status: int | None = None
+            self.sent: list[tuple[int, dict[str, object]]] = []
+
+        def _send(self, status: int, body: dict[str, object]) -> None:
+            self.sent.append((status, body))
+
+    handler = _KeepAliveHandler()
+    lease1 = _LeaseSpy()
+    lease2 = _LeaseSpy()
+    exc = ResidentRequestError(400, "bad_input", "nope")
+
+    assert handle_resident_json_request_error(handler, lease1, exc) is True
+    assert lease1.total_terminals == 1
+
+    handler.headers = {}
+    assert handle_resident_json_request_error(handler, lease2, exc) is True
+    assert lease2.total_terminals == 1
+
+    handler.headers = {}
+    assert handle_resident_json_request_error(handler, lease2, exc) is True
+    assert lease2.total_terminals == 1
+    assert len(handler.sent) == 3
+
+
+def test_handle_post_exception_respects_default_off_for_plain_resident_error(monkeypatch) -> None:
+    import pytest
+
+    from core.http_error_boundary import (
+        RESIDENT_HTTP_BOUNDARY_ENV,
+        handle_post_exception,
+    )
+    from core.resident_identity import ResidentRequestError
+
+    monkeypatch.setenv(RESIDENT_HTTP_BOUNDARY_ENV, "0")
+
+    class _DummyHandler:
+        def __init__(self) -> None:
+            self.headers: object = {}
+            self._headers_already_sent = False
+            self._response_status: int | None = None
+            self.sent: list[tuple[int, dict[str, object]]] = []
+
+        def _send(self, status: int, body: dict[str, object]) -> None:
+            self.sent.append((status, body))
+
+    class _DummyHost:
+        def _log(self, msg: str) -> None:
+            _ = msg
+
+    handler = _DummyHandler()
+    exc = ResidentRequestError(400, "bad_input", "nope")
+    with pytest.raises(ResidentRequestError) as exc_info:
+        handle_post_exception(handler, _DummyHost(), exc)
+    assert exc_info.value is exc
+    assert handler.sent == []

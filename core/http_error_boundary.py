@@ -55,9 +55,9 @@ def resolve_resident_request_error_wire(exc: ResidentRequestError) -> tuple[int,
 def _record_resident_request_lease_terminal(
     handler: Any, lease: Any, exc: ResidentRequestError
 ) -> None:
-    if lease is None or getattr(handler, "_resident_lease_terminal_recorded", False):
+    if lease is None or getattr(handler, "_resident_lease_terminal_for", None) is lease:
         return
-    setattr(handler, "_resident_lease_terminal_recorded", True)
+    setattr(handler, "_resident_lease_terminal_for", lease)
     if exc.http_status == 413:
         discard: object = getattr(lease, "record_discard", None)
         if callable(discard):
@@ -164,23 +164,13 @@ def handle_post_exception(handler: Any, host: Any, exc: Exception) -> None:
     if isinstance(exc, TransportControlError):
         handler._reject(400, "invalid_request", "invalid transport controls")
         return
-    if isinstance(exc, ResidentRequestError):
-        state = sq_request_boundary(handler)
-        already_sent = (
-            bool(getattr(handler, "_headers_already_sent", False))
-            or state.phase is not SQRequestBoundaryState.NOT_STARTED
-        )
-        if already_sent:
-            return
-        status, wire = resolve_resident_request_error_wire(exc)
-        handler._response_status = status
-        state.commit()
-        state.finish()
-        try:
-            handler._send(status, wire)
-        except OSError:
-            with contextlib.suppress(Exception):
-                _LOG.debug("http_error_boundary_write_failed")
+    if isinstance(exc, ResidentRequestError) and (
+        is_resident_http_boundary_enabled() or _is_resident_capacity_error(exc)
+    ):
+        cur = getattr(handler, "_current_lease", None)
+        lease = cur() if callable(cur) else None
+        log_fn = getattr(host, "_log", None)
+        handle_resident_json_request_error(handler, lease, exc, log_fn)
         return
     if not isinstance(exc, ValueError):
         raise exc
