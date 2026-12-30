@@ -212,7 +212,7 @@ class PoolTurnStream:
                 return False
             if self._acc.err:
                 return False
-            if self._native_tool_early_stop and chunk is not None and should_early_stop_native_tool(
+            if self._native_tool_early_stop and chunk is not None and chunk.tool_calls and should_early_stop_native_tool(
                 emulate_tools=bool(self._ctx.emulate_tools), has_attachments=ctx_has_attachments(self._ctx),
                 zero_canon=ctx_is_zero_canon(self._ctx), tool_calls=chunk.tool_calls,
                 enabled=self._native_tool_early_stop, is_terminal=bool(chunk.is_terminal or driver.is_terminal(line, chunk)),
@@ -297,4 +297,3 @@ class PoolTurnStream:
         return build_canonical_or_legacy_result(
             self._usage_tracker, acc, self._bridge, is_client_gone_err=is_client_disconnected_error,
         )
-

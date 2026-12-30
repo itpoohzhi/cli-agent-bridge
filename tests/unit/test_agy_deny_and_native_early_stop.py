@@ -110,7 +110,7 @@ def test_load_native_early_stop_fail_closed_edge_configs(tmp_path: Path) -> None
     dir_path.mkdir()
     assert load_native_tool_early_stop_enabled(env=env_on, default_path=dir_path) is False
     bad_utf8 = tmp_path / "bad_utf8.json"
-    bad_utf8.write_bytes(b"\xff\xfe\xfd")
+    bad_utf8.write_bytes(b'{"AGY_NATIVE_TOOL_EARLY_STOP_ENABLED": true, "note": "\xff"}')
     assert load_native_tool_early_stop_enabled(env=env_on, default_path=bad_utf8) is False
 
 
@@ -173,20 +173,12 @@ def test_ctx_has_attachments(ctx_kwargs: dict[str, Any], expected: bool) -> None
 
 
 def test_real_turn_context_attachments_and_zero_canon() -> None:
-    ctx_att = TurnContext(
-        model="m", effort="low", prompt="p", attachment_set=cast(Any, object())
-    )
+    assert ctx_has_attachments(TurnContext(model="m", effort="low", prompt="p")) is False
+    ctx_att = TurnContext(model="m", effort="low", prompt="p", attachment_set=cast(Any, object()))
     assert ctx_has_attachments(ctx_att) is True
-    ctx_img = TurnContext(
-        model="m", effort="low", prompt="p", images=(cast(Any, object()),)
-    )
+    ctx_img = TurnContext(model="m", effort="low", prompt="p", images=(cast(Any, object()),))
     assert ctx_has_attachments(ctx_img) is True
-    ctx_zc = TurnContext(
-        model="m",
-        effort="low",
-        prompt="p",
-        handler=SimpleNamespace(_review_profile="zero-canon"),
-    )
+    ctx_zc = TurnContext(model="m", effort="low", prompt="p", handler=SimpleNamespace(_review_profile="zero-canon"))
     assert ctx_is_zero_canon(ctx_zc) is True
     assert ctx_is_zero_canon(TurnContext(model="m", effort="low", prompt="p")) is False
 
@@ -278,17 +270,23 @@ def test_pool_turn_stream_early_stop_bypassed_by_ctx(
     assert stream._acc.err != NATIVE_TOOL_EARLY_STOP_ERR
 
 
+def test_pool_turn_stream_early_stop_real_turn_context_triggers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _prepare_stream_env(monkeypatch, tmp_path, "true")
+    ctx = TurnContext(model="m", effort="low", prompt="p", emulate_tools=True)
+    driver = _FakeDriver([_make_chunk([{"name": "write_file"}]), _make_chunk()], {1})
+    stream = agy_pool_session.PoolTurnStream(ctx, None, threading.Lock(), lambda: True)
+    assert stream._consume_line(driver, '{"type":"tool_call"}\n') is False
+    assert stream._acc.err == NATIVE_TOOL_EARLY_STOP_ERR
+    assert driver.calls == 1
+
+
 def test_pool_turn_stream_early_stop_real_turn_context_zero_canon(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _prepare_stream_env(monkeypatch, tmp_path, "true")
-    ctx = TurnContext(
-        model="m",
-        effort="low",
-        prompt="p",
-        emulate_tools=True,
-        handler=SimpleNamespace(_review_profile="zero-canon"),
-    )
+    ctx = TurnContext(model="m", effort="low", prompt="p", emulate_tools=True, handler=SimpleNamespace(_review_profile="zero-canon"))
     driver = _FakeDriver([_make_chunk([{"name": "write_file"}]), _make_chunk()], {1})
     stream = agy_pool_session.PoolTurnStream(ctx, None, threading.Lock(), lambda: True)
     assert stream._consume_line(driver, '{"type":"tool_call"}\n') is True
@@ -297,12 +295,19 @@ def test_pool_turn_stream_early_stop_real_turn_context_zero_canon(
     assert stream._acc.err != NATIVE_TOOL_EARLY_STOP_ERR
 
 
+@pytest.mark.parametrize(
+    ("chunk_is_terminal", "terminal_indices"),
+    [(True, set()), (False, {0})],
+    ids=["chunk_is_terminal", "driver_is_terminal"],
+)
 def test_pool_turn_stream_early_stop_skips_terminal_chunk(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, chunk_is_terminal: bool, terminal_indices: set[int]
 ) -> None:
     _prepare_stream_env(monkeypatch, tmp_path, "true")
-    chunk = _make_chunk([{"name": "write_file"}], is_terminal=True)
-    driver = _FakeDriver([chunk], {0})
+    chunk = _make_chunk([{"name": "write_file"}], is_terminal=chunk_is_terminal)
+    driver = _FakeDriver([chunk], terminal_indices)
     stream = agy_pool_session.PoolTurnStream(_make_ctx(), None, threading.Lock(), lambda: True)
-    assert stream._consume_line(driver, '{"type":"result"}\n') is False
+    cont = stream._consume_line(driver, '{"type":"result"}\n')
+    if terminal_indices:
+        assert cont is False
     assert stream._acc.err != NATIVE_TOOL_EARLY_STOP_ERR
