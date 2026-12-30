@@ -18,6 +18,7 @@ from adapters.stdio_drivers.agy_demand_standby_adapter import build_agy_profile_
 from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, ResidentHomeError, ResidentHomeStore
 from core.agy_turn_policy import AgyTurnPolicy
 from core.backend_adapter import TurnContext
+from core.seatbelt_cwd_guard import SANDBOX_EXEC_BIN, load_seatbelt_deny_cwd_write_enabled
 from core.stdio_resident.standby_pool_fsm import ProfileKey
 
 _LOG = logging.getLogger(__name__)
@@ -104,7 +105,18 @@ def _session_key(key: ResidentAffinityKey) -> str:
 def _argv_digest(argv: Sequence[str]) -> str:
     return hashlib.sha256(json.dumps(list(argv), separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
 
+def _isolation_tag(*, emulate_no_attachments: bool, seatbelt_active: bool) -> str:
+    base = "emulate_no_attachments" if emulate_no_attachments else "off"
+    if not seatbelt_active:
+        return base
+    return "seatbelt_ro_cwd" if base == "off" else f"{base}+seatbelt_ro_cwd"
 
+def _build_argv_safe(deps: SlotFactoryDeps, opts: dict[str, object]) -> list[str] | None:
+    try:
+        return deps.driver.build_argv([deps.launcher_path], opts)
+    except (ValueError, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("seatbelt_or_argv_refused err=%s", type(exc).__name__)
+        return None
 
 def _extract_reservation(raw: object) -> tuple[bool, str | None]:
     if raw is None or raw is False:
@@ -134,7 +146,6 @@ def _safe_release(admission: PressureAdmissionRegistry | None, reservation_id: s
 def _extract_slot_id(raw: object) -> str | None:
     slot_id = getattr(raw, "slot_id", None)
     return slot_id if isinstance(slot_id, str) and slot_id else None
-
 
 def _extract_claimed(
     raw: object, fallback_home: Path,
@@ -177,6 +188,14 @@ def _submit_demand_safe(runtime: StandbyRuntime, pk: ProfileKey, accel: object, 
             fn(pk, accel, policy_digest=pol_digest)
         except Exception as exc:
             _LOG.warning("agy_slot_factory_demand_submit_failed err=%s", type(exc).__name__)
+
+def _register_spec_safe(deps: SlotFactoryDeps, req: SlotCreateRequest, pk: ProfileKey, argv: list[str]) -> None:
+    reg = getattr(deps.standby_runtime, "register_spec", None)
+    if callable(reg):
+        try:
+            reg(pk, key=req.key, argv=argv, env_base=deps.base_env, fwd_env=req.ctx.fwd_env or {}, cwd=req.ctx.cwd, gen=req.gen)
+        except Exception:
+            _LOG.warning("AGY standby spec registration failed", exc_info=True)
 
 def _claim_or_spawn(
     deps: SlotFactoryDeps, req: SlotCreateRequest, home_dir: Path, argv: list[str],
@@ -234,24 +253,24 @@ def create_agy_slot(deps: SlotFactoryDeps, req: SlotCreateRequest) -> SlotCreate
         _safe_release(deps.admission, res_id)
         return None
     prep_ms = max(0.0, (deps.clock() - t0) * 1000.0)
-    emulate_iso, has_att = _accel_flag(accel, "emulate_isolation_enabled"), bool(getattr(req.ctx, "images", None))
-    opts: dict[str, object] = {"model": req.ctx.target_model or req.ctx.model, "effort": req.ctx.effort, "safety_cap_s": req.required_s, "emulate_isolation_enabled": emulate_iso, "emulate_tools": req.ctx.emulate_tools, "has_attachments": has_att}
-    argv = deps.driver.build_argv([deps.launcher_path], opts)
-    spawn_timeout_s = extract_spawn_print_timeout_s(argv, req.required_s)
-    if spawn_timeout_s is None:
+    seatbelt_opt = load_seatbelt_deny_cwd_write_enabled(env=deps.base_env)
+    if seatbelt_opt is None:  # fail-closed: невалидный флаг не отключает Seatbelt молча
+        logging.getLogger(__name__).warning("seatbelt_config_invalid_refusing_slot")
         _fail_cleanup(deps, home_dir, res_id, reap_pending=False)
         return None
-    fwd_digest = env_digest(req.ctx.fwd_env)
-    use_standby = _accel_flag(accel, "demand_standby_enabled") and deps.standby_runtime is not None
-    pk = build_agy_profile_key(model=req.key.model, effort=req.key.effort, owner_hash=req.key.owner_hash, cwd=req.ctx.cwd, home_dir=str(deps.source_home), isolation_mode="emulate_no_attachments" if (emulate_iso and req.ctx.emulate_tools and not has_att) else "off", has_attachments=has_att, env_digest=fwd_digest, argv_digest=_argv_digest(argv), policy_digest=pol_digest, review_profile=req.key.profile_tag) if use_standby else None
-    if use_standby and deps.standby_runtime is not None and pk is not None:
-        if callable(reg := getattr(deps.standby_runtime, "register_spec", None)):
-            try:
-                reg(pk, key=req.key, argv=argv, env_base=deps.base_env, fwd_env=req.ctx.fwd_env or {}, cwd=req.ctx.cwd, gen=req.gen)
-            except Exception:
-                import logging
-
-                logging.getLogger(__name__).warning("AGY standby spec registration failed", exc_info=True)
+    emulate_iso, has_att = _accel_flag(accel, "emulate_isolation_enabled"), bool(getattr(req.ctx, "images", None))
+    opts: dict[str, object] = {"model": req.ctx.target_model or req.ctx.model, "effort": req.ctx.effort, "safety_cap_s": req.required_s, "emulate_isolation_enabled": emulate_iso, "emulate_tools": req.ctx.emulate_tools, "has_attachments": has_att, "zero_canon": bool(getattr(req.ctx, "zero_canon", False)), "seatbelt_deny_cwd_write_enabled": seatbelt_opt, "cwd": req.ctx.cwd}
+    argv = _build_argv_safe(deps, opts)
+    spawn_timeout_s = extract_spawn_print_timeout_s(argv, req.required_s) if argv is not None else None
+    if argv is None or spawn_timeout_s is None:
+        _fail_cleanup(deps, home_dir, res_id, reap_pending=False)
+        return None
+    seatbelt_active = bool(argv and argv[0] == SANDBOX_EXEC_BIN)  # по факту итогового argv, а не по намерению
+    iso_tag = _isolation_tag(emulate_no_attachments=bool(emulate_iso and req.ctx.emulate_tools and not has_att), seatbelt_active=seatbelt_active)
+    fwd_digest, use_standby = env_digest(req.ctx.fwd_env), _accel_flag(accel, "demand_standby_enabled") and deps.standby_runtime is not None
+    pk = build_agy_profile_key(model=req.key.model, effort=req.key.effort, owner_hash=req.key.owner_hash, cwd=req.ctx.cwd, home_dir=str(deps.source_home), isolation_mode=iso_tag, has_attachments=has_att, env_digest=fwd_digest, argv_digest=_argv_digest(argv), policy_digest=pol_digest, review_profile=req.key.profile_tag) if use_standby else None
+    if pk is not None:
+        _register_spec_safe(deps, req, pk, argv)
     t_spawn = deps.clock()
     try:
         transport, target_home, state, hit, claimed_slot_id = _claim_or_spawn(deps, req, home_dir, argv, pk, accel, pol_digest)

@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final
 
-from core import agy_turn_policy
 from core.turn_outcome_contract import TurnOutcomeKind
 
 __all__ = [
@@ -25,6 +24,9 @@ _REASON_EMPTY: Final[str] = "empty_output"
 
 _INFRA_FRAME_REASONS: Final[frozenset[str]] = frozenset(
     {"frame_oversize", "delta_frame_oversize", _REASON_PROMPT_REWRITTEN}
+)
+_LIFECYCLE_TEARDOWN_REASONS: Final[frozenset[str]] = frozenset(
+    {"draining", "disabled", "not_owned", "ownership_lost", "cancelled", "disconnected"}
 )
 
 
@@ -54,9 +56,9 @@ def _append_unique(primary: str, secondary: tuple[str, ...], reason: str) -> tup
     return (*secondary, reason)
 
 
-def is_chunking_allowed(requested: bool = False) -> bool:
+def is_chunking_allowed(requested: bool = False, *, hard_disabled: bool = True) -> bool:
     """Fail closed: a request never overrides the hard-disable policy (P-06)."""
-    return requested and not agy_turn_policy.RESIDENT_CHUNKING_HARD_DISABLED
+    return requested and not hard_disabled
 
 
 def build_frame_reason_chain(
@@ -64,9 +66,12 @@ def build_frame_reason_chain(
     *,
     hidden_prompt_rewritten: bool = False,
     chunking_requested: bool = False,
+    chunking_hard_disabled: bool = True,
 ) -> ReasonChain:
     """Build a frame-level chain without ever overwriting ``primary``."""
-    chunking_allowed = is_chunking_allowed(chunking_requested)
+    chunking_allowed = is_chunking_allowed(
+        chunking_requested, hard_disabled=chunking_hard_disabled
+    )
     secondary: tuple[str, ...] = ()
     if hidden_prompt_rewritten:
         secondary = _append_unique(primary, secondary, _REASON_PROMPT_REWRITTEN)
@@ -109,7 +114,7 @@ def classify_release_retire_reason(
     tool_calls_count: int,
     fallback_reason: str = "release_retire",
 ) -> ReasonChain:
-    """Explain a release/retire, preferring the underlying empty-turn cause."""
+    """Explain a release/retire, preserving lifecycle teardown precedence."""
     if not has_checkpoint:
         chain = classify_empty_turn_reason(
             text=text,
@@ -118,6 +123,16 @@ def classify_release_retire_reason(
             has_checkpoint=has_checkpoint,
         )
         if chain.primary != _REASON_OK:
+            if fallback_reason in _LIFECYCLE_TEARDOWN_REASONS:
+                secondary = _append_unique(fallback_reason, (), chain.primary)
+                for reason in chain.secondary:
+                    secondary = _append_unique(fallback_reason, secondary, reason)
+                return ReasonChain(
+                    primary=fallback_reason,
+                    secondary=secondary,
+                    outcome_kind="infra_error",
+                    chunking_allowed=chain.chunking_allowed,
+                )
             return ReasonChain(
                 primary=chain.primary,
                 secondary=_append_unique(chain.primary, chain.secondary, fallback_reason),
