@@ -16,6 +16,7 @@ from core.exec_profile_types import ExecPlan
 from core.stdio_resident import codex_driver, codex_mcp_wire, codex_protocol_fsm
 from core.stdio_resident.codex_driver import CodexAppServerV2Driver
 from core.stdio_resident.codex_protocol_fsm import (
+    EffectKind,
     EventKind,
     ProtocolEvent,
     ProtocolPhase,
@@ -144,11 +145,8 @@ def test_prepare_encode_attaches_mcp_and_strips_on_service_tier_env(
     policy = state.native_mcp.thread_policy
     assert policy is not None
     assert state.policy_fp == compute_codex_policy_fp(
-        base_instructions=params["baseInstructions"],
-        developer_instructions=params["developerInstructions"],
-        suppress_tools=True,
-        zero_canon=False,
-        native_enabled=False,
+        base_instructions=params["baseInstructions"], developer_instructions=params["developerInstructions"],
+        suppress_tools=True, zero_canon=False, native_enabled=False,
         mcp_policy_fp=codex_mcp_wire.native_mcp_policy_digest(policy),
     )
     for output in (repr(state.policy_fp), repr(state), caplog.text):
@@ -156,8 +154,12 @@ def test_prepare_encode_attaches_mcp_and_strips_on_service_tier_env(
 
 
 @pytest.mark.parametrize("drift", ["schemas", "tools", "epoch", "flag"])
-@pytest.mark.parametrize("custom", [False, True])
-def test_warm_thread_reuses_on_same_policy_and_restarts_on_drift(drift: str, custom: bool) -> None:
+@pytest.mark.parametrize(("custom", "enforce"), [(False, False), (True, False), (False, True)])
+def test_warm_thread_reuses_on_same_policy_and_restarts_on_drift(
+    drift: str, custom: bool, enforce: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if enforce:
+        monkeypatch.setattr("core.exec_profile_codex_context.read_commentary_mode", lambda: "enforce")
     h, spec = _Handle(), _spec()
     ctx = _context(**({"developer_instructions": "Custom override"} if custom else {}))
     if custom:
@@ -171,14 +173,13 @@ def test_warm_thread_reuses_on_same_policy_and_restarts_on_drift(drift: str, cus
     }[drift]
     if drift == "flag":
         next_ctx["env"][MCP] = "false"
-
     with TurnWireSessionScope.bind(spec):
         h.prepare(ctx)
+        assert h.driver.protocol_state.native_mcp.thread_policy is not None
         h.start(ctx)
         h.finish("completed")
         h.prepare(ctx)
     assert len(h.requests("thread/start")) == 1
-
     with TurnWireSessionScope.bind(next_spec):
         h.prepare(next_ctx)
     assert len(h.requests("thread/start")) == 2
@@ -273,8 +274,8 @@ def test_start_turn_rejects_mismatched_native_mcp_plan(monkeypatch: pytest.Monke
     policy = state.native_mcp.thread_policy
     assert plan is not None and policy is not None and plan.policy != policy
     event = replace(original, payload={**original.payload, "native_mcp_plan": plan})
-    try:
-        failure = repr(transition(state, event))
-    except Exception as exc:
-        failure = repr(exc)
-    assert "resident_protocol_failed" in failure and "native_mcp_policy_mismatch" in failure
+    nxt, effects = transition(state, event)
+    assert nxt.phase is ProtocolPhase.FAILED
+    assert nxt.error_code == "resident_protocol_failed"
+    assert "native_mcp_policy_mismatch" in (nxt.error_message or "")
+    assert all(eff.kind is not EffectKind.SEND_FRAME for eff in effects)

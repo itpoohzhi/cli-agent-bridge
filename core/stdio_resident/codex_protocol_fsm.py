@@ -81,7 +81,7 @@ _Handler: TypeAlias = Callable[[ProtocolState, JsonMap], TransitionResult]
 _CmdHandler: TypeAlias = Callable[[ProtocolState, ProtocolEvent], TransitionResult]
 
 _DELTAS: Mapping[str, str] = {"item/agentMessage/delta": "content", "item/reasoning/textDelta": "reasoning", "item/reasoning/summaryTextDelta": "reasoning_summary"}
-_ACTIVITY_METHODS: frozenset[str] = frozenset({"item/started", "item/completed", "thread/tokenUsage/updated", "thread/status/changed", "thread/settings/updated", "mcpServer/startupStatus/updated", "hook/started", "hook/completed", "account/rateLimits/updated", "turn/moderationMetadata"})
+_ACTIVITY_METHODS: frozenset[str] = frozenset({"item/started", "item/completed", "item/mcpToolCall/progress", "thread/tokenUsage/updated", "thread/status/changed", "thread/settings/updated", "mcpServer/startupStatus/updated", "hook/started", "hook/completed", "account/rateLimits/updated", "turn/moderationMetadata"})
 _THREAD_PHASES = frozenset((ProtocolPhase.INITIALIZED, ProtocolPhase.THREAD_READY, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
 _TURN_PHASES = frozenset((ProtocolPhase.THREAD_READY, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
 _TERMINAL_PHASES = frozenset((ProtocolPhase.FAILED, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
@@ -163,12 +163,11 @@ def _start_turn(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
         return _fail(s, "resident_protocol_failed", "turn/start needs server threadId")
     p = event.payload
     raw_mp = p.get("native_mcp_plan")
-    if isinstance(raw_mp, cmw.NativeMcpTurnPlan):
-        if raw_mp.requested and raw_mp.policy != s.native_mcp.thread_policy:
-            return _fail(s, "resident_protocol_failed", "native_mcp_policy_mismatch")
-        nxt_mcp = cmw.open_native_mcp_turn(s.native_mcp, raw_mp)
-    else:
-        nxt_mcp = cmw.close_native_mcp_turn(s.native_mcp)
+    mp = raw_mp if isinstance(raw_mp, cmw.NativeMcpTurnPlan) else None
+    thread_policy = s.native_mcp.thread_policy
+    if (thread_policy is not None or (mp is not None and mp.requested)) and (mp is None or mp.policy != thread_policy):
+        return _fail(s, "resident_protocol_failed", "native_mcp_policy_mismatch")
+    nxt_mcp = cmw.open_native_mcp_turn(s.native_mcp, mp) if mp is not None else cmw.close_native_mcp_turn(s.native_mcp)
     rid, zc = s.next_request_id, bool(p.get("zero_canon", s.zero_canon))
     st = bool(p.get("suppress_tools", p.get("emulate_tools", s.suppress_tools)))
     raw_in = p.get("input")

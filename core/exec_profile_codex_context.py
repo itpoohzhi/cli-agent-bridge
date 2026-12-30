@@ -161,7 +161,7 @@ def _can_reuse_standard_thread(
 ) -> bool:
     override_inst = ctx.get("developer_instructions")
     override_without_directive = isinstance(override_inst, str) and bool(override_inst) and COMMENTARY_NO_STOP_DIRECTIVE not in override_inst
-    prompt_drifted = bool(suppressed and desired_suppress and not override_without_directive  # его отслеживает policy_fp
+    prompt_drifted = bool(suppressed and desired_suppress and not desired_mcp_fp and not override_without_directive  # его отслеживает policy_fp
                           and getattr(state, "developer_instructions_enforce", False) != (not override_inst and read_commentary_mode() == "enforce"))
     if override_without_directive and native_enabled is None:
         native_enabled = read_native_system_flag(_suppression_env(effective_env_for_service_tier(_mapping(ctx.get("env")))))

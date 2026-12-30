@@ -243,7 +243,7 @@ def _reduce_mcp_item(
         return "reject", binding
     entries = binding.allowed_mcp_items
     if method == "item/started" and item is not None:
-        if dig in binding.seen_mcp_item_ids or len(entries) >= _MAX_MCP_ITEMS_PER_TURN:
+        if dig in binding.seen_mcp_item_ids or len(binding.seen_mcp_item_ids) >= _MAX_MCP_ITEMS_PER_TURN or len(entries) >= _MAX_MCP_ITEMS_PER_TURN:
             return "reject", binding
         entry = (dig, str(item["server"]), str(item["tool"]))
         return "activity", replace(
@@ -273,18 +273,17 @@ def reduce_native_mcp_notification(
     lifecycle = method in _MCP_LIFECYCLE_METHODS and item is not None and item.get("type") == _MCP_ITEM_TYPE
     if binding.mode == "legacy" or not (progress or lifecycle):
         return "legacy", binding
-    if is_forbidden_elicitation_method(method) or zero_canon or server_plan or not suppress_tools:
+    if zero_canon or server_plan or not suppress_tools:
         return "reject", binding
     if binding.mode != "active" or (policy := binding.thread_policy) is None:
         return "reject", binding
-    for key, expected in (("threadId", thread_id), ("turnId", turn_id)):
-        if key in params and (value := params.get(key)) is not None and value != expected:
-            return "reject", binding
+    if thread_id is None or turn_id is None or params.get("threadId") != thread_id or params.get("turnId") != turn_id:
+        return "reject", binding
     if not progress and not is_allowed_bridge_mcp_item(
         item, allowed_server=policy.server_name, allowed_tools=frozenset(policy.allowed_tools)
     ):
         return "reject", binding
-    raw_id = params.get("itemId") if progress else None
-    if raw_id is None and item is not None:
-        raw_id = item.get("id")
-    return _reduce_mcp_item(binding, method, item, raw_id)
+    raw_id = item.get("id") if item is not None else None
+    if item is not None and "id" in item and "itemId" in params and params["itemId"] != raw_id:
+        return "reject", binding
+    return _reduce_mcp_item(binding, method, item, params.get("itemId", raw_id) if progress else raw_id)

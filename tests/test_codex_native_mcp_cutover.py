@@ -163,6 +163,10 @@ def test_reduce_lifecycle_started_progress_completed() -> None:
     for params in (_notice(server="foreign"), _notice(tool="foreign"),
                    {**_notice(), "threadId": "foreign"}, {**_notice(), "turnId": "foreign"}):
         assert _reduce(binding, STARTED, params)[0] == "reject"
+    for key in ("threadId", "turnId"):
+        incomplete = _notice()
+        _ = incomplete.pop(key)
+        assert _reduce(binding, STARTED, incomplete)[0] == "reject"
     assert _reduce(binding, ELICIT, progress)[0] == "legacy"  # handled by FSM fail-closed elicitation guard
     for flags in ({"zero_canon": True}, {"server_plan": True}, {"suppress_tools": False}):
         assert _reduce(binding, STARTED, _notice(), **flags)[0] == "reject"
@@ -176,6 +180,9 @@ def test_reduce_max_items_cap_1024() -> None:
     for index in range(1024):
         outcome, binding = _reduce(binding, STARTED, _notice(str(index)))
         assert outcome == "activity", index
+        outcome, binding = _reduce(binding, COMPLETED, _notice(str(index)))
+        assert outcome == "activity" and not binding.allowed_mcp_items, index
+    assert len(binding.seen_mcp_item_ids) == 1024
     assert _reduce(binding, STARTED, _notice("1024"))[0] == "reject"
 
 
@@ -190,13 +197,11 @@ def test_resolve_native_mcp_turn_fail_closed(monkeypatch: pytest.MonkeyPatch) ->
     plan, config = wire.resolve_native_mcp_turn({}, **defaults)
     assert plan.policy is None and config is None
     monkeypatch.setattr(wire, "read_native_mcp_flag", lambda *a, **k: True)
-    for changes in ({"scope": None}, {"zero_canon": True}, {"server_plan": True},
-                    {"suppress_tools": False}):
+    for changes in ({"scope": None}, {"zero_canon": True}, {"server_plan": True}, {"suppress_tools": False}):
         plan, config = wire.resolve_native_mcp_turn({}, **{**defaults, **changes})
         assert plan.policy is None and config is None
     plan, config = wire.resolve_native_mcp_turn({}, **defaults)
-    assert plan == wire.NativeMcpTurnPlan(True, _policy())
-    assert config is not None and SERVER in repr(config)
+    assert plan == wire.NativeMcpTurnPlan(True, _policy()) and config is not None and SERVER in repr(config)
 
 
 def _start_thread(plan: wire.NativeMcpTurnPlan, servers: dict[str, object]):
@@ -205,58 +210,53 @@ def _start_thread(plan: wire.NativeMcpTurnPlan, servers: dict[str, object]):
         "config": {"mcp_servers": servers}, "native_mcp_plan": plan,
         "suppress_tools": True, "zero_canon": False, "server_plan": False,
     }))
-    request = next(effect.payload for effect in effects
-                   if effect.kind == fsm.EffectKind.SEND_FRAME
-                   and effect.payload.get("method") == "thread/start")
+    request = next(e.payload for e in effects if e.kind == fsm.EffectKind.SEND_FRAME
+                   and e.payload.get("method") == "thread/start")
     return state, request
+
+
+def _server_event(**fields: object) -> fsm.ProtocolEvent:
+    return fsm.ProtocolEvent(fsm.EventKind.SERVER_FRAME, {"jsonrpc": "2.0", **fields})
 
 
 def _active_turn() -> fsm.ProtocolState:
     plan = wire.NativeMcpTurnPlan(True, _policy())
     state, request = _start_thread(plan, {SERVER: {"url": URL}})
     assert SERVER in repr(request) and "mcp_servers" in repr(request)
-    state, _ = fsm.transition(state, fsm.ProtocolEvent(fsm.EventKind.SERVER_FRAME, {
-        "jsonrpc": "2.0", "id": request["id"], "result": {"thread": {"id": THREAD}},
-    }))
-    params = {"threadId": THREAD, "input": [{"type": "text", "text": "test"}]}
-    state, _ = fsm.transition(state, fsm.ProtocolEvent(fsm.EventKind.START_TURN, {
-        "params": params, "native_mcp_plan": plan, "suppress_tools": True,
-        "zero_canon": False, "server_plan": False,
-    }))
-    state, _ = fsm.transition(state, fsm.ProtocolEvent(fsm.EventKind.SERVER_FRAME, {
-        "jsonrpc": "2.0", "method": "turn/started", "params": {
-            "threadId": THREAD, "turn": {"id": TURN, "status": "inProgress", "items": []},
-        },
-    }))
-    return state
+    state, _ = fsm.transition(state, _server_event(id=request["id"], result={"thread": {"id": THREAD}}))
+    payload: dict[str, object] = {"params": {"threadId": THREAD, "input": [{"type": "text", "text": "test"}]},
+                                  "suppress_tools": True, "zero_canon": False, "server_plan": False}
+    for candidate in (payload, {**payload, "native_mcp_plan": wire.NativeMcpTurnPlan(False, None)}):
+        failed, effects = fsm.transition(state, fsm.ProtocolEvent(fsm.EventKind.START_TURN, candidate))
+        assert failed.phase is fsm.ProtocolPhase.FAILED
+        assert "native_mcp_policy_mismatch" in (failed.error_message or "")
+        assert all(e.kind is not fsm.EffectKind.SEND_FRAME for e in effects)
+    state, _ = fsm.transition(state, fsm.ProtocolEvent(fsm.EventKind.START_TURN, {**payload, "native_mcp_plan": plan}))
+    params = {"threadId": THREAD, "turn": {"id": TURN, "status": "inProgress", "items": []}}
+    return fsm.transition(state, _server_event(method="turn/started", params=params))[0]
 
 
 def test_fsm_admits_allowed_mcp_blocks_elicitation_foreign_and_strips_untrusted_config() -> None:
-    _, request = _start_thread(wire.NativeMcpTurnPlan(True, None), {"untrusted": {"url": URL}})
-    assert "mcp_servers" not in repr(request) and "untrusted" not in repr(request)
+    for requested in (True, False):
+        _, request = _start_thread(wire.NativeMcpTurnPlan(requested, None), {"untrusted": {"url": URL}})
+        assert "mcp_servers" not in repr(request) and "untrusted" not in repr(request)
     state = _active_turn()
     for method, params in (
         (STARTED, _notice(status="inProgress")),
         (PROGRESS, {"threadId": THREAD, "turnId": TURN, "itemId": "item-1", "message": "working"}),
         (COMPLETED, _notice(status="completed")),
     ):
-        state, effects = fsm.transition(state, fsm.ProtocolEvent(fsm.EventKind.SERVER_FRAME, {
-            "jsonrpc": "2.0", "method": method, "params": params,
-        }))
+        state, effects = fsm.transition(state, _server_event(method=method, params=params))
         assert state.phase != fsm.ProtocolPhase.FAILED
         if method == PROGRESS:
-            assert all(effect.kind != fsm.EffectKind.EMIT_PROGRESS for effect in effects)
-    state, effects = fsm.transition(state, fsm.ProtocolEvent(fsm.EventKind.SERVER_FRAME, {
-        "jsonrpc": "2.0", "method": ELICIT, "id": 71, "params": {
-            "threadId": THREAD, "turnId": TURN, "serverName": SERVER, "message": "Confirm?",
-        },
-    }))
+            assert any(effect.kind == fsm.EffectKind.EMIT_PROGRESS and effect.payload.get("kind") == PROGRESS
+                       for effect in effects)
+    elicitation = {"threadId": THREAD, "turnId": TURN, "serverName": SERVER, "message": "Confirm?"}
+    state, effects = fsm.transition(state, _server_event(method=ELICIT, id=71, params=elicitation))
     assert state.phase != fsm.ProtocolPhase.FAILED
     assert any(effect.kind == fsm.EffectKind.SEND_FRAME and effect.payload.get("id") == 71
                and isinstance((err := effect.payload.get("error")), dict) and err.get("code") == -32001 for effect in effects)
-    state, effects = fsm.transition(state, fsm.ProtocolEvent(fsm.EventKind.SERVER_FRAME, {
-        "jsonrpc": "2.0", "method": STARTED, "params": _notice(server="foreign"),
-    }))
+    state, effects = fsm.transition(state, _server_event(method=STARTED, params=_notice(server="foreign")))
     assert state.phase == fsm.ProtocolPhase.FAILED
     assert any(effect.kind == fsm.EffectKind.EMIT_ERROR
                and "builtin_tool_event_forbidden" in repr(effect.payload) for effect in effects)
