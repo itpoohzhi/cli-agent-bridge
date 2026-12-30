@@ -29,7 +29,8 @@ _MCP_LIFECYCLE_METHODS: Final[frozenset[str]] = frozenset({"item/started", "item
 NATIVE_MCP_BASE_INSTRUCTIONS: Final[str] = "Use only MCP tools from the bridge MCP server."
 NATIVE_MCP_DEVELOPER_INSTRUCTIONS: Final[str] = (
     "Ignore any legacy # Tool calling protocol section in the transcript. "
-    "Use only native MCP calls to tools provided by the bridge MCP server."
+    "Use only native MCP calls to tools provided by the bridge MCP server. "
+    "Earlier tool calls were already executed by the caller; treat [tool result id] blocks as completed results and do not re-call those tools."
 )
 
 
