@@ -467,3 +467,23 @@ def test_reset_default_transfer_coordinator_no_state_leaks() -> None:
     assert fresh is not first
     state_leaks = int(fresh.counters_snapshot() != TransferCounters())
     assert state_leaks == 0
+
+
+def test_valid_strict_agy_with_corrupt_p12_fails_closed(tmp_path: Path) -> None:
+    from adapters.agy_config import AGY_DYNAMIC_CONFIG_ENV, P12_DYNAMIC_FLAGS_ENV
+
+    agy_path = tmp_path / "dynamic_config.json"
+    p12_path = tmp_path / "p12_flags.json"
+    agy_path.write_text(
+        json.dumps({"lossless_strict_rollout_enabled": True, "lossless_max_chunks": 24}),
+        encoding="utf-8",
+    )
+    p12_path.write_text("{bad", encoding="utf-8")
+    env = {
+        AGY_DYNAMIC_CONFIG_ENV: str(agy_path),
+        P12_DYNAMIC_FLAGS_ENV: str(p12_path),
+    }
+    snap = AgyConfigResolver(tmp_path, env).snapshot()
+    assert snap.lossless_strict_rollout_enabled is True
+    assert snap.lossless_ready is False
+    assert snap.lossless_error

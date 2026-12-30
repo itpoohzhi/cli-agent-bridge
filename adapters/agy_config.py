@@ -279,10 +279,9 @@ class AgyConfigResolver:
         )
         agy_data: dict[str, object] | None = None
         try:
-            agy_data, p12_data = self._read_domain_files()
-            self._snapshot = self._compose_snapshot(
-                1, agy_data, p12_data, base=defaults, resident=resident_cfg
-            )
+            agy_data = self._read_one(self._dynamic_config_path)
+            p12_data = self._read_one(self._p12_flags_path)
+            self._snapshot = self._compose_snapshot(1, agy_data, p12_data, base=defaults, resident=resident_cfg)
         except ValueError as exc:
             self._snapshot = self._init_fallback(defaults, resident_cfg, agy_data, exc)
 
@@ -325,12 +324,13 @@ class AgyConfigResolver:
             **fields, **timeouts,
         )
 
+    @staticmethod
+    def _read_one(path: Path | None) -> dict[str, object] | None:
+        return _read_json_file(path) if path is not None and path.exists() else None
+
     def _read_domain_files(self) -> tuple[dict[str, object] | None, dict[str, object] | None]:
         """Читает AGY- и P12-файлы раздельно; поднимает `ValueError` при битом JSON."""
-        agy_data = _read_json_file(self._dynamic_config_path) if self._dynamic_config_path.exists() else None
-        p12_path = self._p12_flags_path
-        p12_data = _read_json_file(p12_path) if p12_path is not None and p12_path.exists() else None
-        return agy_data, p12_data
+        return self._read_one(self._dynamic_config_path), self._read_one(self._p12_flags_path)
 
     def snapshot(self) -> AgyConfigSnapshot:
         """O(1) потокобезопасное чтение текущего неизменяемого снимка."""
