@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Final
 
+from core.lossless_config_policy import ResolvedLosslessConfig, resolve_strict_lossless_config
 from core.lossless_delivery_policy import (
     DEFAULT_CHUNK_ACK_TIMEOUT_S,
     DEFAULT_FINAL_TURN_IDLE_TIMEOUT_S,
@@ -212,7 +213,7 @@ def _resolve_capacity_limits(
 def resolve_lossless_limits(
     env: Mapping[str, str], dynamic_cfg: Mapping[str, object] | None = None
 ) -> LosslessLimits:
-    """Resolve LosslessLimits with strict priority: env > dynamic_cfg > safe default."""
+    """Разрешить LosslessLimits (legacy приоритет env > dynamic_cfg > default для обратной совместимости)."""
     clamp, safe_frame, max_chunks, concurrency, queue, queue_wait, kill_grace = (
         _resolve_capacity_limits(env, dynamic_cfg)
     )
@@ -242,6 +243,13 @@ def resolve_lossless_limits(
         chunk_ack_timeout_s=timeouts.chunk_ack_timeout_s,
         final_turn_idle_timeout_s=timeouts.final_turn_idle_timeout_s,
     )
+
+
+def resolve_strict_lossless_limits(
+    env: Mapping[str, str], dynamic_cfg: Mapping[str, object] | None = None, *, strict_mode: bool = False
+) -> ResolvedLosslessConfig:
+    """Строго разрешить lossless-лимиты (dynamic_cfg > env > default) через policy."""
+    return resolve_strict_lossless_config(env, dynamic_cfg, strict_mode=strict_mode)
 
 
 def build_loss_receipt(
