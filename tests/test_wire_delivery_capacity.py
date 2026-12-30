@@ -19,6 +19,7 @@ from core.backend_adapter import TurnContext
 from core.context_overflow_wire import build_context_overflow_request_error
 from core.lossless_chunker import ChunkLimitExceededError
 from core.lossless_delivery_capacity import evaluate_delivery_capacity
+from core.resident_identity import ResidentRequestError
 
 _RRE_CLS = type(build_context_overflow_request_error(detail="probe", prompt_raw=b"x", reason="probe"))
 _SECRET_SENTINEL = "SECRET_PROMPT_SENTINEL_9f42a8c1_NEVER_LOG"
@@ -315,3 +316,136 @@ def test_flag_on_fake_resolver_fallback_default(
 def test_agy_runtime_line_cap() -> None:
     runtime_path = Path(__file__).resolve().parents[1] / "adapters" / "agy_runtime.py"
     assert runtime_path.read_bytes().count(b"\n") <= 434
+
+
+def _run_unmocked_overflow_case(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    safe_frame_bytes: int,
+    hard_frame_clamp_bytes: int,
+    max_chunks: int,
+    framing_enabled: bool,
+    prompt: str,
+    expected_reason: str,
+    lossless_enabled: bool = True,
+) -> tuple[str, dict[str, object], str]:
+    import dataclasses
+    import logging
+    from types import SimpleNamespace
+    from typing import cast
+
+    import adapters.agy_runtime as agy_runtime_mod
+    from core.lossless_contracts import LosslessLimits
+
+    resolver = AgyConfigResolver(tmp_path, env={})
+    limits = LosslessLimits(
+        safe_frame_bytes=safe_frame_bytes,
+        hard_frame_clamp_bytes=hard_frame_clamp_bytes,
+        max_chunks=max_chunks,
+        lossless_enabled=lossless_enabled,
+    )
+    snap = dataclasses.replace(
+        resolver.snapshot(),
+        lossless=limits,
+        chunk_framing_enabled=framing_enabled,
+    )
+    runtime = object.__new__(AgyRuntime)
+    setattr(runtime, "_config_resolver", resolver)
+    monkeypatch.setenv("BRIDGE_DELIVERY_CAPACITY_SSOT_ENABLED", "true")
+    agy_logger = logging.getLogger("adapters.agy_runtime")
+    monkeypatch.setattr(agy_logger, "propagate", True)
+    ctx = cast(TurnContext, cast(object, SimpleNamespace(emulate_tools=False)))
+
+    with caplog.at_level(logging.WARNING, logger="adapters.agy_runtime"):
+        with pytest.raises(ResidentRequestError) as exc_info:
+            runtime._build_delivery_plan(prompt, ctx, snap)
+
+    exc = exc_info.value
+    assert exc.http_status == 413
+    assert exc.code == "context_length_exceeded"
+
+    rejected_records = [
+        rec
+        for rec in caplog.records
+        if rec.name == "adapters.agy_runtime" and "delivery_capacity_rejected" in rec.getMessage()
+    ]
+    assert len(rejected_records) == 1
+    rec = rejected_records[0]
+    log_msg = rec.getMessage()
+    rec_args = rec.args
+    assert isinstance(rec_args, tuple)
+    assert len(rec_args) >= 1
+    first_arg = rec_args[0]
+    assert isinstance(first_arg, dict)
+    payload = cast(dict[str, object], first_arg)
+    assert payload["reason"] == expected_reason
+    assert payload["truncated"] is False
+    if "allowed" in payload:
+        assert payload["allowed"] is False
+
+    encoder = agy_runtime_mod.AgyStreamJsonDriver(snap.resident).encode_turn
+    decision = agy_runtime_mod.evaluate_delivery_capacity(
+        prompt,
+        single_frame_encoder=encoder,
+        limits=snap.lossless,
+        framing_enabled=snap.chunk_framing_enabled,
+        tool_emulation=False,
+        limit_source="default",
+    )
+    assert decision.allowed is False
+    assert decision.reason == expected_reason
+
+    exc_text = f"{exc} {getattr(exc, 'message', '')} {getattr(exc, 'detail', '')}"
+    assert _SECRET_SENTINEL not in log_msg
+    assert _SECRET_SENTINEL not in repr(payload)
+    assert _SECRET_SENTINEL not in exc_text
+    assert _SECRET_SENTINEL not in repr(exc)
+    assert _SECRET_SENTINEL not in repr(vars(exc))
+    return exc_text, payload, log_msg
+
+
+def test_flag_on_unmocked_chunk_limit_overflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    prompt = f"{_SECRET_SENTINEL} " + ("x" * 110_000)
+    exc_text, payload, _log_msg = _run_unmocked_overflow_case(
+        tmp_path,
+        monkeypatch,
+        caplog,
+        safe_frame_bytes=16384,
+        hard_frame_clamp_bytes=98304,
+        max_chunks=2,
+        framing_enabled=True,
+        prompt=prompt,
+        expected_reason="lossless_max_chunks_exceeded",
+        lossless_enabled=True,
+    )
+    assert payload["reason"] == "lossless_max_chunks_exceeded"
+    assert "lossless max_chunks (2)" in exc_text
+
+
+def test_flag_on_unmocked_single_frame_clamp_overflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    prompt = f"{_SECRET_SENTINEL} " + ("x" * 110_000)
+    exc_text, payload, _log_msg = _run_unmocked_overflow_case(
+        tmp_path,
+        monkeypatch,
+        caplog,
+        safe_frame_bytes=16384,
+        hard_frame_clamp_bytes=98304,
+        max_chunks=2,
+        framing_enabled=False,
+        prompt=prompt,
+        expected_reason="single_frame_clamp_exceeded",
+        lossless_enabled=False,
+    )
+    assert payload["reason"] == "single_frame_clamp_exceeded"
+    assert "single_frame_clamp_exceeded" in exc_text
+    assert "lossless max_chunks" not in exc_text

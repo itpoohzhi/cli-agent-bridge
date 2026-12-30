@@ -1,19 +1,15 @@
 from __future__ import annotations
 
-import ast
-import copy
 import inspect
 import logging
-import textwrap
-from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
-import adapters.stdio_drivers.agy_stream_driver as agy_stream_driver
+from adapters.stdio_drivers import agy_stream_driver
 from adapters.stdio_drivers.agy_pool_session import PoolFrame
 from adapters.stdio_drivers.agy_resident_turn import (
     is_slot_early_stop_latched,
@@ -21,345 +17,544 @@ from adapters.stdio_drivers.agy_resident_turn import (
     record_slot_early_stop_on_retire,
     slot_epoch_key,
 )
-from adapters.stdio_drivers.agy_stream_driver import PoolDeps, ResidentAgyPool
-from core.agy_native_early_stop import (
-    NATIVE_TOOL_EARLY_STOP_ERR,
-    EpochEarlyStopLatch,
+from adapters.stdio_drivers.agy_stream_driver import (
+    PoolDeps,
+    ResidentAgyPool,
+    _PoolTurn,
+    _Slot,
 )
+from core.agy_native_early_stop import NATIVE_TOOL_EARLY_STOP_ERR
+from core.agy_resident_home import ResidentHomeStore, SlotState
 from core.backend_adapter import TurnResult
 
-_ENV_ON: dict[str, str] = {"BRIDGE_EARLY_STOP_ISOLATION_ENABLED": "true"}
-_ENV_OFF: dict[str, str] = {"BRIDGE_EARLY_STOP_ISOLATION_ENABLED": "false"}
+ENV_FLAG = "BRIDGE_EARLY_STOP_ISOLATION_ENABLED"
 
 
-def _fake_result(error_kind: str = "") -> TurnResult:
-    return cast(TurnResult, cast(object, SimpleNamespace(error_kind=error_kind)))
+@dataclass(frozen=True)
+class _FakeKey:
+    canonical: str
+
+    def canonical_key(self) -> str:
+        return self.canonical
 
 
-def _make_pool(
-    monkeypatch: pytest.MonkeyPatch,
-    base_env: Mapping[str, str],
-) -> ResidentAgyPool:
-    monkeypatch.setattr(
-        agy_stream_driver,
-        "build_default_pool_runtime",
-        lambda *args, **kwargs: (SimpleNamespace(), SimpleNamespace(), False),
-    )
+@dataclass
+class _FakeTransport:
+    alive: bool = True
+    pgid: int = 4242
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+    def terminate_group(self) -> None:
+        self.alive = False
+
+
+class _FakePoolTurnStream:
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        self.attached_lanes: list[Any] = []
+        self.failures: list[tuple[str, str]] = []
+
+    def attach_reasoning_lane(self, lane: Any) -> None:
+        self.attached_lanes.append(lane)
+
+    def fail(self, err: str, error_kind: str = "") -> None:
+        self.failures.append((err, error_kind))
+
+
+def _make_pool(tmp_path: Path, *, enabled: bool) -> ResidentAgyPool:
+    src_dir = tmp_path / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
     deps = PoolDeps(
-        base_env=dict(base_env),
-        driver=cast(Any, SimpleNamespace()),
-        reasoning_policy_eval=cast(
-            Any,
-            lambda *args, **kwargs: SimpleNamespace(
-                allowed=True, floor=0, reason="ok"
-            ),
-        ),
-        max_idx_fn=cast(Any, lambda *args, **kwargs: 0),
+        base_env={ENV_FLAG: "true" if enabled else "false"},
+        source_home=src_dir,
+        free_mem_fn=lambda: 80,
+        total_mem_fn=lambda: 32768,
     )
     return ResidentAgyPool(
-        "/fake/launcher",
-        cast(Any, SimpleNamespace()),
+        "fake-agy",
+        ResidentHomeStore(tmp_path / "homes"),
         deps=deps,
     )
 
 
-def _make_slot(slot_key: str, epoch: int) -> Any:
-    key = SimpleNamespace(canonical_key=lambda: slot_key)
-    return SimpleNamespace(
-        key=key,
+def _make_slot(
+    tmp_path: Path,
+    *,
+    canonical: str,
+    generation: int = 1,
+    epoch: int = 3,
+    state: SlotState = SlotState.IDLE,
+    turns: int = 1,
+    spawn_shape_fp: str = "fp-1",
+) -> _Slot:
+    slot_home = tmp_path / f"slot-g{generation}-e{epoch}"
+    slot_home.mkdir(parents=True, exist_ok=True)
+    return _Slot(
+        key=cast(Any, cast(object, _FakeKey(canonical=canonical))),
+        home_dir=slot_home,
+        transport=cast(Any, cast(object, _FakeTransport())),
+        generation=generation,
         epoch=epoch,
-        turns=1,
-        spawn_policy_digest="pol-1",
-        spawn_shape_fp="fp-1",
-        spawn_print_timeout_s=120.0,
-        last_fingerprint="fp-1",
-        last_checkpoint=None,
-        reasoning_state=SimpleNamespace(),
-        transport=SimpleNamespace(is_alive=lambda: True),
+        state=state,
+        created_at=0.0,
+        last_used_at=0.0,
+        turns=turns,
+        spawn_shape_fp=spawn_shape_fp,
+        reasoning_state=cast(Any, cast(object, SimpleNamespace(active_readers=()))),
+        spawn_print_timeout_s=3600,
     )
 
 
-def _compile_in_driver(param_names: list[str], body: list[ast.stmt]) -> Callable[..., Any]:
-    fn = ast.FunctionDef(
-        name="_run",
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[ast.arg(arg=name) for name in param_names],
-            kwonlyargs=[],
-            kw_defaults=[],
-            defaults=[],
+def _make_turn(fingerprint: str = "fp-1") -> _PoolTurn:
+    ctx = SimpleNamespace(
+        emulate_tools=False,
+        rid="req-1",
+        turn_id="req-1",
+        model="gemini-4-neon-high",
+        target_model="",
+        effort="high",
+        cwd="",
+        print_timeout_s=60,
+        safety_cap_s=60.0,
+        on_activity=None,
+        messages=[{"role": "user", "content": "hi"}],
+        prompt="hi",
+    )
+    turn_policy = SimpleNamespace(
+        diagnostics_enabled=False,
+        frame_clamp_bytes=65536,
+        frame_policy_valid=True,
+        resident_frame_clamp_enabled=False,
+        accel=SimpleNamespace(
+            frame_admission_enabled=False,
+            pressure_admission_enabled=False,
         ),
-        body=body,
-        decorator_list=[],
     )
-    mod = ast.Module(body=[fn], type_ignores=[])
-    ast.fix_missing_locations(mod)
-    ns: dict[str, Any] = {}
-    exec(compile(mod, "<agy_stream_driver_branch>", "exec"), agy_stream_driver.__dict__, ns)
-    return cast(Callable[..., Any], ns["_run"])
+    return _PoolTurn(
+        ctx=cast(Any, cast(object, ctx)),
+        writer=None,
+        fingerprint=fingerprint,
+        turn_policy=cast(Any, cast(object, turn_policy)),
+        max_frame_bytes=65536,
+    )
 
 
-def _compile_acquire_reuse_branch() -> Callable[..., Any]:
-    src = textwrap.dedent(inspect.getsource(ResidentAgyPool._acquire_slot))
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.If):
-            continue
-        test = node.test
-        if (
-            isinstance(test, ast.Compare)
-            and isinstance(test.left, ast.Name)
-            and test.left.id == "reused"
-            and len(test.ops) == 1
-            and isinstance(test.ops[0], ast.IsNot)
-            and len(test.comparators) == 1
-            and isinstance(test.comparators[0], ast.Constant)
-            and test.comparators[0].value is None
-        ):
-            tail = ast.parse("return (None, 'retired', retry, None, next_gen)").body[0]
-            return _compile_in_driver(
-                ["self", "reused", "key", "ctx", "turn", "policy", "fingerprint", "required_s", "next_gen"],
-                [copy.deepcopy(node), tail],
-            )
-    raise AssertionError("if reused is not None branch not found in _acquire_slot")
-
-
-def _compile_execute_retire_branch() -> Callable[..., Any]:
-    src = textwrap.dedent(inspect.getsource(ResidentAgyPool._execute_on_slot))
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
-        for _, value in ast.iter_fields(node):
-            if not isinstance(value, list):
-                continue
-            for idx in range(len(value) - 1):
-                first, second = value[idx], value[idx + 1]
-                if (
-                    isinstance(first, ast.Assign)
-                    and isinstance(first.value, ast.Call)
-                    and isinstance(first.value.func, ast.Name)
-                    and first.value.func.id == "read_pool_turn"
-                    and isinstance(second, ast.If)
-                ):
-                    tail = ast.parse("return result").body[0]
-                    return _compile_in_driver(
-                        ["self", "stream", "payload", "read", "lane", "slot", "epoch", "owns_slot"],
-                        [copy.deepcopy(first), copy.deepcopy(second), tail],
-                    )
-    raise AssertionError("read_pool_turn retire branch not found in _execute_on_slot")
-
-
-def test_new_early_stop_latch_and_pool_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
-    latch_a = new_early_stop_latch()
-    latch_b = new_early_stop_latch()
-    assert isinstance(latch_a, EpochEarlyStopLatch)
-    assert latch_a is not latch_b
-    latch_a.record_early_stop(slot_epoch_key("slot-x", 1))
-    latch_a.retire_epoch(slot_epoch_key("slot-x", 1))
-    assert latch_b.active_count() == 0
-    assert latch_b.retired_count() == 0
-
-    pool_a = _make_pool(monkeypatch, _ENV_OFF)
-    pool_b = _make_pool(monkeypatch, _ENV_ON)
-    assert isinstance(pool_a._early_stop_latch, EpochEarlyStopLatch)
-    assert pool_a._early_stop_latch is not pool_b._early_stop_latch
-
-
-def test_is_slot_early_stop_latched_flag_off_ignores_populated_latch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("BRIDGE_EARLY_STOP_ISOLATION_ENABLED", "true")
+def test_new_early_stop_latch_initial_state() -> None:
     latch = new_early_stop_latch()
-    key = slot_epoch_key("slot-a", 2)
-    latch.record_early_stop(key)
-    latch.retire_epoch(key)
-    assert latch.is_latched(key) is True
-    assert is_slot_early_stop_latched(latch, "slot-a", 2, {}) is False
-    assert is_slot_early_stop_latched(latch, "slot-a", 2, _ENV_OFF) is False
-    assert is_slot_early_stop_latched(latch, "slot-a", 2, _ENV_ON) is True
-
-
-def test_record_slot_early_stop_on_retire_flag_off_noop(caplog: pytest.LogCaptureFixture) -> None:
-    latch = new_early_stop_latch()
-    logger = logging.getLogger("test.early_stop.off")
-    with caplog.at_level(logging.INFO, logger=logger.name):
-        res = record_slot_early_stop_on_retire(
-            latch, "slot-a", 1, _fake_result(NATIVE_TOOL_EARLY_STOP_ERR), _ENV_OFF, logger
-        )
-    assert res is False
     assert latch.active_count() == 0
     assert latch.retired_count() == 0
-    assert "early_stop_latch_recorded" not in caplog.text
+    assert latch.is_latched("acct:model:1") is False
+    assert latch.record_early_stop("acct:model:1") is False
+    assert latch.active_count() == 1
+    assert latch.is_latched("acct:model:1") is False
+    assert latch.record_early_stop("acct:model:1") is True
+    assert latch.is_latched("acct:model:1") is True
+
+
+def test_slot_epoch_key_formats_canonical_and_epoch(tmp_path: Path) -> None:
+    slot = _make_slot(tmp_path, canonical="acct-1:gemini-4:high", epoch=7)
+    assert slot_epoch_key(slot.key.canonical_key(), slot.epoch) == "acct-1:gemini-4:high:7"
+
+
+def test_is_slot_early_stop_latched_flag_on_and_off(tmp_path: Path) -> None:
+    slot = _make_slot(tmp_path, canonical="acct-1:gemini-4:high", epoch=3)
+    key = slot_epoch_key(slot.key.canonical_key(), slot.epoch)
+    pool_on = _make_pool(tmp_path / "on", enabled=True)
+    pool_off = _make_pool(tmp_path / "off", enabled=False)
+
+    assert (
+        is_slot_early_stop_latched(
+            pool_on._early_stop_latch,
+            slot.key.canonical_key(),
+            slot.epoch,
+            pool_on._base_env,
+        )
+        is False
+    )
+    assert (
+        is_slot_early_stop_latched(
+            pool_off._early_stop_latch,
+            slot.key.canonical_key(),
+            slot.epoch,
+            pool_off._base_env,
+        )
+        is False
+    )
+
+    assert pool_on._early_stop_latch.record_early_stop(key) is False
+    pool_on._early_stop_latch.retire_epoch(key)
+    assert pool_on._early_stop_latch.retired_count() == 1
+    assert pool_on._early_stop_latch.active_count() == 0
+    assert pool_on._early_stop_latch.is_latched(key) is True
+    assert (
+        is_slot_early_stop_latched(
+            pool_on._early_stop_latch,
+            slot.key.canonical_key(),
+            slot.epoch,
+            pool_on._base_env,
+        )
+        is True
+    )
+
+    assert pool_off._early_stop_latch.record_early_stop(key) is False
+    pool_off._early_stop_latch.retire_epoch(key)
+    assert pool_off._early_stop_latch.retired_count() == 1
+    assert pool_off._early_stop_latch.active_count() == 0
+    assert pool_off._early_stop_latch.is_latched(key) is True
+    assert (
+        is_slot_early_stop_latched(
+            pool_off._early_stop_latch,
+            slot.key.canonical_key(),
+            slot.epoch,
+            pool_off._base_env,
+        )
+        is False
+    )
+
+
+def test_record_slot_early_stop_on_retire_flag_off(tmp_path: Path) -> None:
+    pool = _make_pool(tmp_path, enabled=False)
+    slot = _make_slot(tmp_path, canonical="acct-1:gemini-4:high", epoch=3)
+    key = slot_epoch_key(slot.key.canonical_key(), slot.epoch)
+    result = TurnResult(
+        state="error",
+        rc=1,
+        err=NATIVE_TOOL_EARLY_STOP_ERR,
+        error_kind=NATIVE_TOOL_EARLY_STOP_ERR,
+    )
+
+    latched = record_slot_early_stop_on_retire(
+        pool._early_stop_latch,
+        slot.key.canonical_key(),
+        slot.epoch,
+        result,
+        pool._base_env,
+        logging.getLogger(agy_stream_driver.__name__),
+    )
+    assert latched is False
+    assert pool._early_stop_latch.retired_count() == 0
+    assert pool._early_stop_latch.active_count() == 0
+    assert pool._early_stop_latch.is_latched(key) is False
 
 
 @pytest.mark.parametrize(
     "error_kind",
-    ["", "rate_limit", "quota_exceeded", "infra_error", "http_429"],
+    [None, "timeout", "transport_eof", "client_disconnected"],
 )
-def test_record_slot_early_stop_ignores_non_early_stop_errors(error_kind: str) -> None:
-    latch = new_early_stop_latch()
-    logger = logging.getLogger("test.early_stop.other")
-    res = record_slot_early_stop_on_retire(
-        latch, "slot-a", 3, _fake_result(error_kind), _ENV_ON, logger
-    )
-    assert res is False
-    assert latch.active_count() == 0
-    assert latch.retired_count() == 0
-    assert is_slot_early_stop_latched(latch, "slot-a", 3, _ENV_ON) is False
-
-
-def test_record_slot_early_stop_flag_on_logs_and_retires_epoch(
-    caplog: pytest.LogCaptureFixture,
+def test_record_slot_early_stop_on_retire_ignores_non_early_stop_errors(
+    tmp_path: Path,
+    error_kind: str | None,
 ) -> None:
-    latch = new_early_stop_latch()
-    logger = logging.getLogger("test.early_stop.on")
-    with caplog.at_level(logging.INFO, logger=logger.name):
-        latched = record_slot_early_stop_on_retire(
-            latch, "slot-a", 4, _fake_result(NATIVE_TOOL_EARLY_STOP_ERR), _ENV_ON, logger
-        )
-    assert isinstance(latched, bool)
-    assert latch.retired_count() == 1
-    assert latch.active_count() == 0
-    assert is_slot_early_stop_latched(latch, "slot-a", 4, _ENV_ON) is True
-    assert is_slot_early_stop_latched(latch, "slot-a", 5, _ENV_ON) is False
-    assert "early_stop_latch_recorded" in caplog.text
-    assert "epoch_key=slot-a:4" in caplog.text
-    assert f"reason={NATIVE_TOOL_EARLY_STOP_ERR}" in caplog.text
-
-
-@pytest.mark.parametrize("flag_on", [True, False])
-def test_acquire_slot_refuses_latched_epoch_when_flag_on_only(
-    monkeypatch: pytest.MonkeyPatch,
-    flag_on: bool,
-) -> None:
-    pool = _make_pool(monkeypatch, _ENV_ON if flag_on else _ENV_OFF)
-    reused = _make_slot("slot-reuse", 5)
-    key_str = slot_epoch_key("slot-reuse", 5)
-    pool._early_stop_latch.record_early_stop(key_str)
-    pool._early_stop_latch.retire_epoch(key_str)
-
-    retired: list[Any] = []
-    monkeypatch.setattr(pool, "_retire", lambda slot: retired.append(slot) or True)
-    monkeypatch.setattr(agy_stream_driver, "policy_digest_of", lambda _pol: "pol-1")
-    monkeypatch.setattr(
-        agy_stream_driver,
-        "warm_frame",
-        lambda *args, **kwargs: replace(PoolFrame("warm"), frame=b"{}"),
-    )
-    monkeypatch.setattr(
-        agy_stream_driver,
-        "prepare_warm_turn",
-        lambda *args, **kwargs: SimpleNamespace(allowed=True, floor=0, reason="ok"),
+    pool = _make_pool(tmp_path, enabled=True)
+    slot = _make_slot(tmp_path, canonical="acct-1:gemini-4:high", epoch=3)
+    key = slot_epoch_key(slot.key.canonical_key(), slot.epoch)
+    result = TurnResult(
+        state="error",
+        rc=1,
+        err=error_kind or "",
+        error_kind=error_kind or "",
     )
 
-    run_reuse = _compile_acquire_reuse_branch()
-    slot_out, mode, frame_out, _floor, next_gen = run_reuse(
-        pool, reused, reused.key, SimpleNamespace(), SimpleNamespace(turn_policy=None),
-        SimpleNamespace(), "fp-1", 30.0, 1,
+    latched = record_slot_early_stop_on_retire(
+        pool._early_stop_latch,
+        slot.key.canonical_key(),
+        slot.epoch,
+        result,
+        pool._base_env,
+        logging.getLogger(agy_stream_driver.__name__),
     )
-    if flag_on:
-        assert slot_out is None
-        assert mode == "retired"
-        assert frame_out.reason == "early_stop_latched"
-        assert retired == [reused]
-        assert next_gen == 2
-    else:
-        assert slot_out is reused
-        assert mode == "hit_reuse"
-        assert frame_out.frame == b"{}"
-        assert retired == []
-
-
-def test_execute_on_slot_healthy_and_teardown_do_not_retire_epoch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pool = _make_pool(monkeypatch, _ENV_ON)
-    slot = _make_slot("slot-healthy", 2)
-    retired: list[Any] = []
-    monkeypatch.setattr(pool, "_retire", lambda s: retired.append(s) or True)
-    monkeypatch.setattr(
-        agy_stream_driver,
-        "read_pool_turn",
-        lambda *args, **kwargs: (_fake_result(""), True),
-    )
-
-    run_exec = _compile_execute_retire_branch()
-    out = run_exec(pool, SimpleNamespace(), b"{}", SimpleNamespace(), None, slot, 2, lambda: True)
-    assert getattr(out, "error_kind", "") == ""
-    assert retired == []
+    assert latched is False
     assert pool._early_stop_latch.retired_count() == 0
     assert pool._early_stop_latch.active_count() == 0
-
-    teardown_fn = getattr(ResidentAgyPool, "_finish_teardown", None)
-    if teardown_fn is not None:
-        teardown_src = inspect.getsource(teardown_fn)
-        assert "retire_epoch" not in teardown_src
-        assert "record_slot_early_stop_on_retire" not in teardown_src
+    assert pool._early_stop_latch.is_latched(key) is False
 
 
-def test_execute_on_slot_early_stop_latches_and_blocks_next_reuse(
-    monkeypatch: pytest.MonkeyPatch,
+def test_record_slot_early_stop_on_retire_records_native_tool_early_stop(
+    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    pool = _make_pool(monkeypatch, _ENV_ON)
-    slot = _make_slot("slot-e2e", 7)
+    caplog.set_level(logging.INFO, logger=agy_stream_driver.__name__)
+    pool = _make_pool(tmp_path, enabled=True)
+    slot = _make_slot(tmp_path, canonical="acct-1:gemini-4:high", epoch=3)
+    key = slot_epoch_key(slot.key.canonical_key(), slot.epoch)
+    early_stop_result = TurnResult(
+        state="error",
+        rc=1,
+        err=NATIVE_TOOL_EARLY_STOP_ERR,
+        error_kind=NATIVE_TOOL_EARLY_STOP_ERR,
+    )
+    logger = logging.getLogger(agy_stream_driver.__name__)
+
+    first = record_slot_early_stop_on_retire(
+        pool._early_stop_latch,
+        slot.key.canonical_key(),
+        slot.epoch,
+        early_stop_result,
+        pool._base_env,
+        logger,
+    )
+    assert first is False
+    assert pool._early_stop_latch.retired_count() == 1
+    assert pool._early_stop_latch.active_count() == 0
+    assert pool._early_stop_latch.is_latched(key) is True
+    assert "early_stop_latch_recorded" in caplog.text
+    assert f"epoch_key={key}" in caplog.text
+
+    slot2 = _make_slot(tmp_path, canonical="acct-1:gemini-4:high", epoch=4)
+    key2 = slot_epoch_key(slot2.key.canonical_key(), slot2.epoch)
+    assert pool._early_stop_latch.record_early_stop(key2) is False
+    second = record_slot_early_stop_on_retire(
+        pool._early_stop_latch,
+        slot2.key.canonical_key(),
+        slot2.epoch,
+        early_stop_result,
+        pool._base_env,
+        logger,
+    )
+    assert second is True
+    assert pool._early_stop_latch.retired_count() == 2
+    assert pool._early_stop_latch.active_count() == 0
+    assert pool._early_stop_latch.is_latched(key2) is True
+
+
+def test_acquire_slot_retires_and_respawns_when_latched_and_flag_on(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = _make_pool(tmp_path, enabled=True)
+    slot = _make_slot(tmp_path, canonical="acct-1:gemini-4:high", epoch=3)
+    fresh_slot = _make_slot(tmp_path, canonical="acct-1:gemini-4:high", generation=2, epoch=4)
+    key = slot_epoch_key(slot.key.canonical_key(), slot.epoch)
+    pool._early_stop_latch.record_early_stop(key)
+    pool._early_stop_latch.retire_epoch(key)
+    assert pool._early_stop_latch.retired_count() == 1
+    assert pool._early_stop_latch.active_count() == 0
+    assert pool._early_stop_latch.is_latched(key) is True
+
     retired: list[Any] = []
-    monkeypatch.setattr(pool, "_retire", lambda s: retired.append(s) or True)
+
+    def _fake_retire(s: Any, *a: Any, **kw: Any) -> bool:
+        retired.append(s)
+        return True
+
+    def _fake_cold_frame(*a: Any, **kw: Any) -> PoolFrame:
+        reason_val = kw.get("reason")
+        if isinstance(reason_val, str):
+            reason = reason_val
+        elif "early_stop_latched" in a:
+            reason = "early_stop_latched"
+        else:
+            reason = "cold_ok"
+        return PoolFrame(reason, frame=b'{"cold":1}')
+
+    monkeypatch.setattr(pool, "_retire", _fake_retire)
+    monkeypatch.setattr(pool, "_try_reuse_or_evict", lambda *a, **kw: (slot, (), 2))
+    monkeypatch.setattr(pool, "_admit_new", lambda *a, **kw: fresh_slot)
+    monkeypatch.setattr(agy_stream_driver, "cold_frame", _fake_cold_frame)
     monkeypatch.setattr(
         agy_stream_driver,
-        "read_pool_turn",
-        lambda *args, **kwargs: (_fake_result(NATIVE_TOOL_EARLY_STOP_ERR), False),
+        "maybe_plan_cold_chunking",
+        lambda *a, **kw: None,
     )
-    monkeypatch.setattr(
-        agy_stream_driver,
-        "evaluate_parse_error_retention",
-        lambda *args, **kwargs: SimpleNamespace(reason="native_tool_early_stop"),
+
+    turn = _make_turn()
+    slot_out, action, frame, _floor, _plan = pool._acquire_slot(
+        slot.key,
+        turn,
+        pool._policy,
     )
-    monkeypatch.setattr(agy_stream_driver, "log_pool_retire", lambda *args, **kwargs: None)
-    monkeypatch.setattr(agy_stream_driver, "policy_digest_of", lambda _pol: "pol-1")
-    monkeypatch.setattr(
-        agy_stream_driver,
-        "warm_frame",
-        lambda *args, **kwargs: replace(PoolFrame("warm"), frame=b"{}"),
-    )
+    assert slot_out is fresh_slot
+    assert action == "retire_respawn"
+    assert frame.reason == "early_stop_latched"
+    assert retired == [slot]
+
+
+def test_acquire_slot_reuses_latched_slot_when_flag_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = _make_pool(tmp_path, enabled=False)
+    slot = _make_slot(tmp_path, canonical="acct-1:gemini-4:high", epoch=3)
+    key = slot_epoch_key(slot.key.canonical_key(), slot.epoch)
+    pool._early_stop_latch.record_early_stop(key)
+    pool._early_stop_latch.retire_epoch(key)
+    assert pool._early_stop_latch.retired_count() == 1
+    assert pool._early_stop_latch.active_count() == 0
+    assert pool._early_stop_latch.is_latched(key) is True
+
+    retired: list[Any] = []
+
+    def _fake_retire(s: Any, *a: Any, **kw: Any) -> bool:
+        retired.append(s)
+        return True
+
+    monkeypatch.setattr(pool, "_retire", _fake_retire)
+    monkeypatch.setattr(pool, "_try_reuse_or_evict", lambda *a, **kw: (slot, (), 2))
     monkeypatch.setattr(
         agy_stream_driver,
         "prepare_warm_turn",
-        lambda *args, **kwargs: SimpleNamespace(allowed=True, floor=0, reason="ok"),
+        lambda *a, **kw: SimpleNamespace(allowed=True, floor=None, reason="ok"),
+    )
+    monkeypatch.setattr(
+        agy_stream_driver,
+        "warm_frame",
+        lambda *a, **kw: PoolFrame("warm_ok", frame=b'{"warm":1}'),
     )
 
-    run_exec = _compile_execute_retire_branch()
-    with caplog.at_level(logging.INFO):
-        run_exec(pool, SimpleNamespace(), b"{}", SimpleNamespace(), None, slot, 7, lambda: True)
+    turn = _make_turn()
+    slot_out, action, _frame, _floor, _plan = pool._acquire_slot(
+        slot.key,
+        turn,
+        pool._policy,
+    )
+    assert slot_out is slot
+    assert action == "hit_reuse"
+    assert retired == []
 
-    assert retired == [slot]
+
+def test_execute_on_slot_records_latch_and_retires_on_early_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=agy_stream_driver.__name__)
+    pool = _make_pool(tmp_path, enabled=True)
+    canonical = "acct-1:gemini-4:high"
+    slot = _make_slot(tmp_path, canonical=canonical, epoch=3)
+    early_stop_result = TurnResult(
+        state="error",
+        rc=1,
+        err=NATIVE_TOOL_EARLY_STOP_ERR,
+        error_kind=NATIVE_TOOL_EARLY_STOP_ERR,
+    )
+    retired: list[Any] = []
+
+    def _fake_retire(s: Any, *a: Any, **kw: Any) -> bool:
+        retired.append(s)
+        return True
+
+    monkeypatch.setattr(pool, "_owns_slot", lambda s, e: True)
+    monkeypatch.setattr(pool, "_retire", _fake_retire)
+    monkeypatch.setattr(agy_stream_driver, "PoolTurnStream", _FakePoolTurnStream)
+    monkeypatch.setattr(
+        agy_stream_driver,
+        "read_pool_turn",
+        lambda *a, **kw: (early_stop_result, False),
+    )
+
+    turn = _make_turn()
+    res = pool._execute_on_slot(
+        slot,
+        turn,
+        b'{"warm":1}',
+        warm_floor=None,
+        lane_enabled=False,
+    )
+    assert res.error_kind == NATIVE_TOOL_EARLY_STOP_ERR
     assert pool._early_stop_latch.retired_count() == 1
     assert pool._early_stop_latch.active_count() == 0
+    assert retired == [slot]
     assert "early_stop_latch_recorded" in caplog.text
-    assert "epoch_key=slot-e2e:7" in caplog.text
+    assert f"epoch_key={canonical}:{slot.epoch}" in caplog.text
 
-    run_reuse = _compile_acquire_reuse_branch()
-    _, mode_old, frame_old, _, _ = run_reuse(
-        pool, slot, slot.key, SimpleNamespace(), SimpleNamespace(turn_policy=None),
-        SimpleNamespace(), "fp-1", 30.0, 1,
+
+def test_execute_on_slot_records_latch_on_poisoned_lane_early_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=agy_stream_driver.__name__)
+    pool = _make_pool(tmp_path, enabled=True)
+    canonical = "acct-1:gemini-4:high"
+    slot = _make_slot(tmp_path, canonical=canonical, epoch=3)
+    early_stop_result = TurnResult(
+        state="error",
+        rc=1,
+        err=NATIVE_TOOL_EARLY_STOP_ERR,
+        error_kind=NATIVE_TOOL_EARLY_STOP_ERR,
     )
-    assert mode_old == "retired"
-    assert frame_old.reason == "early_stop_latched"
+    fake_lane = SimpleNamespace(retire_required=True, start_warm=lambda: True)
+    retired: list[Any] = []
 
-    fresh_slot = _make_slot("slot-e2e", 8)
-    reused_new, mode_new, _, _, _ = run_reuse(
-        pool, fresh_slot, fresh_slot.key, SimpleNamespace(), SimpleNamespace(turn_policy=None),
-        SimpleNamespace(), "fp-1", 30.0, 1,
+    def _fake_retire(s: Any, *a: Any, **kw: Any) -> bool:
+        retired.append(s)
+        return True
+
+    monkeypatch.setattr(pool, "_owns_slot", lambda s, e: True)
+    monkeypatch.setattr(pool, "_attach_lane", lambda *a, **kw: fake_lane)
+    monkeypatch.setattr(pool, "_retire", _fake_retire)
+    monkeypatch.setattr(agy_stream_driver, "PoolTurnStream", _FakePoolTurnStream)
+    monkeypatch.setattr(
+        agy_stream_driver,
+        "read_pool_turn",
+        lambda *a, **kw: (early_stop_result, True),
     )
-    assert reused_new is fresh_slot
-    assert mode_new == "hit_reuse"
 
-
-def test_agy_stream_driver_line_count_within_cap() -> None:
-    driver_path = (
-        Path(__file__).resolve().parent.parent
-        / "adapters"
-        / "stdio_drivers"
-        / "agy_stream_driver.py"
+    turn = _make_turn()
+    res = pool._execute_on_slot(
+        slot,
+        turn,
+        b'{"warm":1}',
+        warm_floor=None,
+        lane_enabled=True,
     )
-    assert len(driver_path.read_text(encoding="utf-8").splitlines()) <= 299
-    assert driver_path.read_bytes().count(b"\n") <= 300
+    assert res.error_kind == NATIVE_TOOL_EARLY_STOP_ERR
+    assert pool._early_stop_latch.retired_count() == 1
+    assert pool._early_stop_latch.active_count() == 0
+    assert retired == [slot]
+    assert "early_stop_latch_recorded" in caplog.text
+    assert f"epoch_key={canonical}:{slot.epoch}" in caplog.text
+
+
+def test_execute_on_slot_healthy_turn_does_not_latch_or_retire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = _make_pool(tmp_path, enabled=True)
+    slot = _make_slot(tmp_path, canonical="acct-1:gemini-4:high", epoch=3)
+    ok_result = TurnResult(state="ok", rc=0, text="ok")
+    retired: list[Any] = []
+
+    def _fake_retire(s: Any, *a: Any, **kw: Any) -> bool:
+        retired.append(s)
+        return True
+
+    monkeypatch.setattr(pool, "_owns_slot", lambda s, e: True)
+    monkeypatch.setattr(pool, "_retire", _fake_retire)
+    monkeypatch.setattr(pool, "_release", lambda *a, **kw: (True, False, ""))
+    monkeypatch.setattr(agy_stream_driver, "PoolTurnStream", _FakePoolTurnStream)
+    monkeypatch.setattr(agy_stream_driver, "checkpoint_for", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        agy_stream_driver,
+        "read_pool_turn",
+        lambda *a, **kw: (ok_result, True),
+    )
+
+    turn = _make_turn()
+    res = pool._execute_on_slot(
+        slot,
+        turn,
+        b'{"warm":1}',
+        warm_floor=None,
+        lane_enabled=False,
+    )
+    assert res.state == "ok"
+    assert pool._early_stop_latch.retired_count() == 0
+    assert pool._early_stop_latch.active_count() == 0
+    assert retired == []
+
+
+def test_finish_teardown_does_not_touch_early_stop_latch() -> None:
+    source = inspect.getsource(ResidentAgyPool._finish_teardown)
+    assert "_early_stop_latch" not in source
+    assert "early_stop_latch" not in source
+    assert "retire_epoch" not in source
+    assert "record_early_stop" not in source
+
+
+def test_agy_stream_driver_line_cap() -> None:
+    driver_file = agy_stream_driver.__file__
+    assert driver_file is not None
+    line_count = len(Path(driver_file).read_text(encoding="utf-8").splitlines())
+    assert line_count <= 299

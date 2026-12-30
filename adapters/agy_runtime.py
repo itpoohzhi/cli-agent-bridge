@@ -249,14 +249,15 @@ class AgyRuntime:
         try:
             return build_cold_turn_frames(prompt, single_frame_encoder=encoder, limits=snap.lossless, framing_enabled=snap.chunk_framing_enabled, tool_emulation=ctx.emulate_tools)
         except Exception as exc:
-            if not isinstance(exc, ChunkLimitExceededError) and not (any(c.__name__ == "ResidentRequestError" for c in type(exc).__mro__) and getattr(exc, "http_status", None) == 413 and getattr(exc, "code", None) == "context_length_exceeded" and is_delivery_capacity_ssot_enabled()):
+            ssot_on = is_delivery_capacity_ssot_enabled()
+            if not isinstance(exc, ChunkLimitExceededError) and not (ssot_on and any(c.__name__ == "ResidentRequestError" for c in type(exc).__mro__) and getattr(exc, "http_status", None) == 413 and getattr(exc, "code", None) == "context_length_exceeded"):
                 raise
-            if not is_delivery_capacity_ssot_enabled():
+            if not ssot_on:
                 raise build_context_overflow_request_error(detail=f"resident prompt exceeds lossless max_chunks ({cast(ChunkLimitExceededError, exc).max_chunks}) capacity", prompt_raw=prompt.encode("utf-8"), reason="lossless_max_chunks_exceeded") from exc
             src, shadowed = self._config_resolver.limit_source_for_snapshot() if callable(getattr(self._config_resolver, "limit_source_for_snapshot", None)) else ("default", False)
             decision = evaluate_delivery_capacity(prompt, single_frame_encoder=encoder, limits=snap.lossless, framing_enabled=snap.chunk_framing_enabled, tool_emulation=ctx.emulate_tools, limit_source=src)
             logging.getLogger(__name__).warning("delivery_capacity_rejected %s shadowed=%s", decision.to_error_payload(), shadowed)
-            raise build_context_overflow_request_error(detail=f"resident prompt exceeds lossless max_chunks ({decision.max_chunks}) capacity", prompt_raw=prompt.encode("utf-8"), reason=decision.reason or "lossless_max_chunks_exceeded") from exc
+            raise build_context_overflow_request_error(detail=f"resident prompt exceeds lossless max_chunks ({decision.max_chunks}) capacity" if decision.reason in ("", "lossless_max_chunks_exceeded") else f"resident prompt rejected by delivery capacity ({decision.reason})", prompt_raw=prompt.encode("utf-8"), reason=decision.reason or "lossless_max_chunks_exceeded") from exc
 
     def _deliver_framed(self, process: subprocess.Popen[bytes], delivery: _Delivery, plan: TurnFramePlan) -> TurnResult:
         """Дожидается ACK каждого synthetic-кадра и дренирует stdout перед следующей записью."""
