@@ -42,6 +42,8 @@ def _spec(**overrides: object) -> TurnMcpSessionSpec:
         "server_name": "bridge",
         "emulate_tools": True,
         "gateway_kind": "persistent",
+        "gateway_epoch": 1,
+        "tool_schemas_digest": "a" * 64,
         "allowed_tool_names": TOOLS,
     }
     fields.update(overrides)
@@ -75,7 +77,7 @@ def _run_thread_event(
     # Подавление включено всегда: zc/server_exec обязана отсечь сама ветка.
     monkeypatch.setattr(ctx_mod, "_desired_suppress_tools", lambda _ctx, _zc: True)
     monkeypatch.setattr(
-        ctx_mod, "_resolve_suppression_bundle", lambda *_a: (False, "base", "dev", "fp", False)
+        ctx_mod, "_resolve_suppression_bundle", lambda *_a, **_kw: (False, "base", "dev", "fp", False)
     )
     env = {} if flag is None else {FLAG: flag}
     _ = ctx_mod._thread_event_and_policy({"env": env, "exec_plan": plan, "model": "gpt-test"}, zc, False)

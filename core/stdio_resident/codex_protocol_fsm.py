@@ -44,7 +44,6 @@ class ProtocolEffect:
     kind: EffectKind
     payload: JsonMap = field(default_factory=dict[str, object])
 
-
 @dataclass(frozen=True)
 class ProtocolState:
     phase: ProtocolPhase = ProtocolPhase.IDLE
@@ -76,6 +75,7 @@ class ProtocolState:
     developer_instructions_enforce: bool = False
     policy_fp: str = ""
     native_promoted: bool = False
+    native_mcp: cmw.NativeMcpBinding = cmw.NativeMcpBinding()
 TransitionResult: TypeAlias = tuple[ProtocolState, tuple[ProtocolEffect, ...]]
 _Handler: TypeAlias = Callable[[ProtocolState, JsonMap], TransitionResult]
 _CmdHandler: TypeAlias = Callable[[ProtocolState, ProtocolEvent], TransitionResult]
@@ -85,7 +85,6 @@ _ACTIVITY_METHODS: frozenset[str] = frozenset({"item/started", "item/completed",
 _THREAD_PHASES = frozenset((ProtocolPhase.INITIALIZED, ProtocolPhase.THREAD_READY, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
 _TURN_PHASES = frozenset((ProtocolPhase.THREAD_READY, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
 _TERMINAL_PHASES = frozenset((ProtocolPhase.FAILED, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
-
 
 def _as_map(val: object) -> JsonMap | None:
     return cast(JsonMap, val) if isinstance(val, Mapping) else None
@@ -101,16 +100,13 @@ def _rpc(method: str, params: JsonMap, rid: int | None = None) -> ProtocolEffect
         frame["id"], frame["params"] = rid, params
     return ProtocolEffect(EffectKind.SEND_FRAME, frame)
 
-
 def _fail(s: ProtocolState, code: str, msg: str) -> TransitionResult:
-    nxt = replace(s, phase=ProtocolPhase.FAILED, pending_request_id=None, interrupt_request_id=None, error_code=code, error_message=msg, retry_errors_seen=0, retry_policy=None, streamed_summary_items=(), saw_content_delta=False)
+    nxt = replace(s, native_mcp=cmw.close_native_mcp_turn(s.native_mcp), phase=ProtocolPhase.FAILED, pending_request_id=None, interrupt_request_id=None, error_code=code, error_message=msg, retry_errors_seen=0, retry_policy=None, streamed_summary_items=(), saw_content_delta=False)
     return nxt, (ProtocolEffect(EffectKind.EMIT_ERROR, {"code": code, "message": msg}),)
 
-
 def _term(s: ProtocolState, phase: ProtocolPhase, status: str, bump: bool = False) -> TransitionResult:
-    nxt = replace(s, phase=phase, epoch=s.epoch + int(bump), pending_request_id=None, interrupt_request_id=None, retry_errors_seen=0, retry_policy=None, streamed_summary_items=(), saw_content_delta=False)
+    nxt = replace(s, native_mcp=cmw.close_native_mcp_turn(s.native_mcp), phase=phase, epoch=s.epoch + int(bump), pending_request_id=None, interrupt_request_id=None, retry_errors_seen=0, retry_policy=None, streamed_summary_items=(), saw_content_delta=False)
     return nxt, (ProtocolEffect(EffectKind.EMIT_TERMINAL, {"status": status, "thread_id": s.thread_id, "turn_id": s.turn_id}),)
-
 
 def _err(err: object, default: str) -> str:
     return rle.error_text(err, default)
@@ -152,18 +148,27 @@ def _start_thread(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     params.update({k: v for k, v in (("baseInstructions", base_inst), ("developerInstructions", dev_inst)) if v is not None})
     raw_enf = p.get("developer_instructions_enforce")
     dev_enforce = bool(allow_inst and (raw_enf if isinstance(raw_enf, bool) else (dev_inst is not None and ccp.COMMENTARY_NO_STOP_DIRECTIVE in dev_inst)))
-    policy_fp = csp.compute_codex_policy_fp(base_instructions=base_inst, developer_instructions=dev_inst, suppress_tools=st, zero_canon=zc, native_enabled=bool(p.get("native_system_enabled", False))) if allow_inst else ""
+    raw_mp = p.get("native_mcp_plan")
+    mp = raw_mp if isinstance(raw_mp, cmw.NativeMcpTurnPlan) else cmw.NativeMcpTurnPlan()
+    tp = mp.policy if (allow_inst and not zc and mp.requested and mp.policy is not None) else None
+    policy_fp = csp.compute_codex_policy_fp(base_instructions=base_inst, developer_instructions=dev_inst, suppress_tools=st, zero_canon=zc, native_enabled=bool(p.get("native_system_enabled", False)), mcp_policy_fp=cmw.native_mcp_policy_digest(tp)) if allow_inst else ""
     if zc or st:
         params["sandbox"], params["approvalPolicy"] = "read-only", "never"
-    nxt = ProtocolState(phase=ProtocolPhase.THREAD_STARTING, epoch=s.epoch + 1, next_request_id=rid + 1, pending_request_id=rid, zero_canon=zc, suppress_tools=st, requested_model=model, requested_service_tier=service_tier, user_agent=s.user_agent, pending_utf8=s.pending_utf8, developer_instructions_enforce=dev_enforce, policy_fp=policy_fp, native_promoted=bool(allow_inst and p.get("native_system_enabled", False)))
+    nxt = ProtocolState(phase=ProtocolPhase.THREAD_STARTING, epoch=s.epoch + 1, next_request_id=rid + 1, pending_request_id=rid, zero_canon=zc, suppress_tools=st, requested_model=model, requested_service_tier=service_tier, user_agent=s.user_agent, pending_utf8=s.pending_utf8, developer_instructions_enforce=dev_enforce, policy_fp=policy_fp, native_promoted=bool(allow_inst and p.get("native_system_enabled", False)), native_mcp=cmw.NativeMcpBinding(thread_policy=tp, mode="deny" if mp.requested else "legacy"))
     return nxt, (_rpc("thread/start", params, rid),)
-
 
 @codex_wire.start_policy(_fail, thread=False)
 def _start_turn(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     if s.phase not in _TURN_PHASES or s.thread_id is None:
         return _fail(s, "resident_protocol_failed", "turn/start needs server threadId")
     p = event.payload
+    raw_mp = p.get("native_mcp_plan")
+    if isinstance(raw_mp, cmw.NativeMcpTurnPlan):
+        if raw_mp.requested and raw_mp.policy != s.native_mcp.thread_policy:
+            return _fail(s, "resident_protocol_failed", "native_mcp_policy_mismatch")
+        nxt_mcp = cmw.open_native_mcp_turn(s.native_mcp, raw_mp)
+    else:
+        nxt_mcp = cmw.close_native_mcp_turn(s.native_mcp)
     rid, zc = s.next_request_id, bool(p.get("zero_canon", s.zero_canon))
     st = bool(p.get("suppress_tools", p.get("emulate_tools", s.suppress_tools)))
     raw_in = p.get("input")
@@ -184,7 +189,7 @@ def _start_turn(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     if zc or st:
         params["approvalPolicy"], params["sandboxPolicy"] = "never", {"type": "readOnly", "networkAccess": False}
     policy = rle.load_retry_policy_snapshot(zero_canon=zc)
-    nxt = replace(s, phase=ProtocolPhase.TURN_ACTIVE, epoch=s.epoch + 1, pending_request_id=rid, interrupt_request_id=None, next_request_id=rid + 1, turn_id=None, zero_canon=zc, suppress_tools=st, requested_model=model, requested_effort=effort, requested_service_tier=next_tier, error_code=None, error_message=None, retry_errors_seen=0, retry_policy=policy, streamed_summary_items=(), saw_content_delta=False, strict_epoch=sg.pin_turn_ledger_config().strict_epoch, track_commentary=event.track_commentary)
+    nxt = replace(s, native_mcp=nxt_mcp, phase=ProtocolPhase.TURN_ACTIVE, epoch=s.epoch + 1, pending_request_id=rid, interrupt_request_id=None, next_request_id=rid + 1, turn_id=None, zero_canon=zc, suppress_tools=st, requested_model=model, requested_effort=effort, requested_service_tier=next_tier, error_code=None, error_message=None, retry_errors_seen=0, retry_policy=policy, streamed_summary_items=(), saw_content_delta=False, strict_epoch=sg.pin_turn_ledger_config().strict_epoch, track_commentary=event.track_commentary)
     return nxt, (_rpc("turn/start", params, rid),)
 
 
@@ -198,12 +203,10 @@ def _cancel_turn(s: ProtocolState, _event: ProtocolEvent) -> TransitionResult:
         return replace(s, interrupt_request_id=rid, next_request_id=rid + 1), (_rpc("turn/interrupt", {"threadId": s.thread_id, "turnId": s.turn_id}, rid),)
     return _term(s, ProtocolPhase.CANCELLED, "interrupted", bump=True)
 
-
 def _advance_epoch(s: ProtocolState, _event: ProtocolEvent) -> TransitionResult:
     active = s.phase in _TURN_PHASES or s.phase is ProtocolPhase.TURN_ACTIVE
     phase = ProtocolPhase.THREAD_READY if active and s.thread_id else s.phase
-    return replace(s, phase=phase, epoch=s.epoch + 1, turn_id=None, pending_request_id=None, interrupt_request_id=None, retry_errors_seen=0, streamed_summary_items=(), saw_content_delta=False), ()
-
+    return replace(s, native_mcp=cmw.close_native_mcp_turn(s.native_mcp), phase=phase, epoch=s.epoch + 1, turn_id=None, pending_request_id=None, interrupt_request_id=None, retry_errors_seen=0, streamed_summary_items=(), saw_content_delta=False), ()
 
 def _on_handshake_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
     if "id" not in frame or s.pending_request_id is None or frame.get("id") != s.pending_request_id:
@@ -282,12 +285,11 @@ def _correlated_summary_text(p: JsonMap) -> str:
     parts = [part for part in summary if isinstance(part, str) and part.strip()]
     return "\n\n".join(parts)
 
-
-def _on_activity(s: ProtocolState, method: str, p: JsonMap) -> TransitionResult:
+def _on_activity(s: ProtocolState, method: str, p: JsonMap, *, bridge_mcp_admitted: bool = False) -> TransitionResult:
     """Живые фреймы хода без клиентской дельты продлевают окно активности (AD-001)."""
     if s.phase is not ProtocolPhase.TURN_ACTIVE or s.thread_id is None or s.turn_id is None or p.get("threadId") != s.thread_id or p.get("turnId") not in (None, s.turn_id):
         return s, ()
-    if not s.zero_canon and sg.is_forbidden_native_tool_event(method, p, suppress_tools=s.suppress_tools):
+    if not s.zero_canon and not bridge_mcp_admitted and sg.is_forbidden_native_tool_event(method, p, suppress_tools=s.suppress_tools):
         return s, (ProtocolEffect(EffectKind.EMIT_PROGRESS, {"kind": "suppressed_native_tool_blocked", "blocked_method": method, "blocked_native_tool": True, "thread_id": s.thread_id, "turn_id": s.turn_id}),)
     effects: list[ProtocolEffect] = []
     progress: dict[str, object] = {"kind": method, "thread_id": s.thread_id, "turn_id": s.turn_id}
@@ -313,21 +315,20 @@ def _on_turn_started(s: ProtocolState, p: JsonMap) -> TransitionResult:
         return replace(s, turn_id=tid, retry_policy=policy), (ProtocolEffect(EffectKind.EMIT_TURN_ACK, {"thread_id": s.thread_id, "turn_id": tid}),)
     return s, ()
 
-
 @codex_wire.native_notifications(_on_delta, _fail)
-def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap) -> TransitionResult:
+def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap, *, bridge_mcp_admitted: bool = False) -> TransitionResult:
     if method == "turn/started":
         return _on_turn_started(s, p)
     if method == "turn/completed":
         return _on_turn_completed(s, p)
-    if s.suppress_tools and not s.zero_canon and (sg.is_forbidden_native_tool_event(method, p, suppress_tools=s.suppress_tools) or cmw.is_forbidden_elicitation_method(method)):
+    if s.suppress_tools and not s.zero_canon and ((not bridge_mcp_admitted and sg.is_forbidden_native_tool_event(method, p, suppress_tools=s.suppress_tools)) or cmw.is_forbidden_elicitation_method(method)):
         if s.phase is not ProtocolPhase.TURN_ACTIVE or s.thread_id is None or s.turn_id is None or p.get("threadId") != s.thread_id or p.get("turnId") not in (None, s.turn_id):
             return s, ()
         return s, (ProtocolEffect(EffectKind.EMIT_PROGRESS, {"kind": "suppressed_native_tool_blocked", "blocked_method": method, "blocked_native_tool": True, "thread_id": s.thread_id, "turn_id": s.turn_id}),)
     if method in _DELTAS:
         return _on_delta(s, _DELTAS[method], p)
     if method in _ACTIVITY_METHODS:
-        return _on_activity(s, method, p)
+        return _on_activity(s, method, p, bridge_mcp_admitted=bridge_mcp_admitted)
     if method == "error" and p.get("threadId") in (None, s.thread_id):
         msg = _err(p.get("error"), "upstream err")
         if is_context_overflow_text(msg):
@@ -340,7 +341,6 @@ def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap) -> Transiti
             return replace(s, retry_errors_seen=dec.state.seen, retry_policy=policy), ()
         return _fail(s, "resident_protocol_failed", msg)
     return s, ()
-
 
 def _on_turn_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
     if "id" in frame and ("result" in frame or "error" in frame):

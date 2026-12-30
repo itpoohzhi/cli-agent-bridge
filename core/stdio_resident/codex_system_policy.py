@@ -91,9 +91,10 @@ def compute_codex_policy_fp(
     suppress_tools: bool,
     zero_canon: bool,
     native_enabled: bool,
+    mcp_policy_fp: str = "",
 ) -> str:
     """Fingerprint the effective thread instructions and policy switches."""
-    policy = {
+    policy: dict[str, object] = {
         "v": 1,
         "suppress_tools": suppress_tools,
         "zero_canon": zero_canon,
@@ -101,6 +102,8 @@ def compute_codex_policy_fp(
         "base_instructions": base_instructions or "",
         "developer_instructions": developer_instructions or "",
     }
+    if mcp_policy_fp:
+        policy["mcp_policy_fp"] = mcp_policy_fp
     canonical = json.dumps(policy, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -118,4 +121,33 @@ def should_restart_for_policy_drift(
         explicit_new_thread
         or state_suppress != desired_suppress
         or (bool(state_policy_fp) and state_policy_fp != desired_policy_fp)
+    )
+
+
+def can_reuse_codex_policy(
+    *,
+    explicit_new_thread: bool,
+    state_suppress_tools: bool,
+    desired_suppress_tools: bool,
+    state_policy_fp: str,
+    desired_policy_fp: str,
+    state_mcp_policy_fp: str,
+    desired_mcp_policy_fp: str,
+    override_without_directive: bool,
+    native_enabled: bool,
+    thread_native_promoted: bool,
+) -> bool:
+    if state_mcp_policy_fp != desired_mcp_policy_fp:
+        return False
+    effective_state_fp = (
+        ""
+        if override_without_directive and not native_enabled and not thread_native_promoted
+        else state_policy_fp
+    )
+    return not should_restart_for_policy_drift(
+        state_policy_fp=effective_state_fp,
+        desired_policy_fp=desired_policy_fp,
+        state_suppress=state_suppress_tools,
+        desired_suppress=desired_suppress_tools,
+        explicit_new_thread=explicit_new_thread,
     )
