@@ -75,7 +75,16 @@ def test_extra_braces_limit_and_kill_switch() -> None:
         {"name": _NAME, "arguments": _ARGS},
     )
     with pytest.raises(LiveParserError):
-        _normalize('{"name":"unknown_tool","arguments":{"path":"a.py"}}}')
+        _normalize('{"name":"/tmp/x","arguments":{"path":"a.py"}}}')
+    with pytest.raises(LiveParserError):
+        _normalize('{"name":"search_files","arguments":{"name":"other","path":"a.py"}}}')
+    path_res = reconstruct_tool_call(
+        '{"name":"/tmp/x","arguments":{"path":"a.py"}}}',
+        _TOOLS,
+        enabled=True,
+        json_repair_enabled=True,
+    )
+    assert path_res.outcome == "reject"
 
 
 @pytest.mark.parametrize(

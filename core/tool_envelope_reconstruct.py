@@ -127,11 +127,11 @@ def _is_strict_extra_braces_envelope(raw: str) -> bool:
     if not parsed.ok or parsed.obj is None or parsed.tail_kind != "extra_braces":
         return False
     name = parsed.obj.get("name")
-    return (
-        isinstance(name, str)
-        and bool(name.strip())
-        and isinstance(parsed.obj.get("arguments"), dict)
-    )
+    arguments = parsed.obj.get("arguments")
+    if not isinstance(name, str) or not name.strip() or not isinstance(arguments, dict):
+        return False
+    args = cast("dict[str, object]", arguments)
+    return not envelope._path_like(name) and not _identity_failure(parsed.obj, args)
 
 
 def reconstruct_tool_call(
