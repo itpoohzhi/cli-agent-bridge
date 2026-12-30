@@ -16,6 +16,7 @@ from adapters.stdio_drivers.agy_pool_usage import PoolTurnUsageTracker
 from adapters.stdio_drivers.agy_resident_turn_io import encode_measured_frame, read_resident_turn_stream
 from adapters.stdio_drivers.agy_stream_transport import StreamAcc, WorkerTransport, emit_chunk, error_result, is_cancelled, merge_usage
 from core.agy_conversation_store import PromptCheckpoint
+from core.agy_native_early_stop import NATIVE_TOOL_EARLY_STOP_ERR, ctx_has_attachments, load_native_tool_early_stop_enabled, should_early_stop_native_tool
 from core.agy_resume_plan import TurnShape, build_echo, make_checkpoint, select_delta, shape_fingerprint
 from core.agy_resident_home import PoolPolicy
 from core.agy_turn_policy import AgyTurnPolicy
@@ -116,6 +117,7 @@ class PoolTurnStream:
         *, reasoning_lane: PoolReasoningLane | None = None, turn_policy: AgyTurnPolicy | None = None, standby_hit: bool = False,
     ) -> None:
         self._ctx, self._writer, self._emit_lock, self._owns_slot = ctx, writer, emit_lock, owns_slot
+        self._native_tool_early_stop = load_native_tool_early_stop_enabled()
         self._reasoning_lane, self._turn_policy = reasoning_lane, turn_policy
         self._usage_tracker = PoolTurnUsageTracker() if turn_policy is not None and turn_policy.pool_canonical_usage_enabled else None
         self._timer = ResidentTurnTimer() if (turn_policy is not None and turn_policy.accel.timing_enabled) else None
@@ -209,6 +211,17 @@ class PoolTurnStream:
                 self._acc.err = "aborted_or_evicted"
                 return False
             if self._acc.err:
+                return False
+            if self._native_tool_early_stop and chunk is not None and should_early_stop_native_tool(
+                emulate_tools=bool(self._ctx.emulate_tools), has_attachments=ctx_has_attachments(self._ctx),
+                zero_canon=bool(getattr(self._ctx, "zero_canon", False)), tool_calls=chunk.tool_calls,
+                enabled=self._native_tool_early_stop,
+            ):
+                _LOG.warning(
+                    "%s req_id=%s count=%d", NATIVE_TOOL_EARLY_STOP_ERR,
+                    getattr(self._ctx, "rid", "") or getattr(self._ctx, "turn_id", ""), len(chunk.tool_calls),
+                )
+                self._acc.err = NATIVE_TOOL_EARLY_STOP_ERR
                 return False
             if lane is not None:
                 lane.observe_control_line(line, chunk.raw if chunk is not None else None)

@@ -4,7 +4,7 @@
 1. Дефолтное включение chunk framing (`AGY_BRIDGE_LOSSLESS_CHUNK_FRAMING_ENABLED`)
    + хвостовой reminder `<tool_call>` на финальном чанке в `emulate`-режиме + kill-switch.
 2. Изоляция `emulate`-режима (`--settings` с `toolPermission: request-review`,
-   `allowNonWorkspaceAccess: false`, `trustedWorkspaces: []`, `permissions.allow: []`),
+   `allowNonWorkspaceAccess: false`, `trustedWorkspaces: []`, `permissions: {"allow": [], "deny": ["*"]}`),
    пустой `0o555` CWD без поломки session key, и отсутствие несовместимого флага `--tools`.
 3. Сохранение и проброс Phase A `init` в `lossless_streaming_delivery` (`_tail.bind(cid)` + replay).
 4. Preflight живого каталога (`_LIVE_CATALOG_PROBE` + kill-switch) и `tool_trace_channel == "reasoning"`.
@@ -154,7 +154,7 @@ def test_emulate_isolation_settings_and_kill_switch() -> None:
     assert parsed_no_att["toolPermission"] == "request-review"
     assert parsed_no_att["allowNonWorkspaceAccess"] is False
     assert parsed_no_att["trustedWorkspaces"] == []
-    assert parsed_no_att["permissions"] == {"allow": []}
+    assert parsed_no_att["permissions"] == {"allow": [], "deny": ["*"]}
 
     raw_with_att = emulate_isolation.resolve_emulate_settings_arg(
         mode="emulate", zero_canon=False, has_attachments=True, environ={}
