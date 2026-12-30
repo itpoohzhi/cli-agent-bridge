@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
+from typing import cast
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_MODULE_LOC = 300
@@ -139,3 +141,92 @@ def test_qoder_driver_untouched_and_binding_preserved() -> None:
     assert qoder_path.exists(), "adapters/stdio_drivers/qoder_driver.py is missing"
     content = qoder_path.read_text(encoding="utf-8")
     assert "def _bind_active_session" in content
+
+
+_BRIDGE_429_FALLBACK_LIMITS = {
+    "core/resident_failover.py": 305,
+    "core/model_penalty.py": 722,
+    "core/passthrough_pool_lease.py": 317,
+    "core/request_retry_dispatch.py": 344,
+    "core/quarantine_v2_adapter.py": 326,
+    "server.py": 7637,
+}
+
+
+def _baseline_loc(entry: object) -> int | None:
+    if isinstance(entry, int) and not isinstance(entry, bool):
+        return entry
+    if isinstance(entry, dict):
+        fields = cast("dict[str, object]", entry)
+        for key in ("baseline_loc", "loc", "max_loc", "lines", "line_count"):
+            value = fields.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+    return None
+
+
+def _monolith_limits(document: object) -> dict[str, int]:
+    """Читает карту путей или список записей, в том числе внутри секции."""
+    limits: dict[str, int] = {}
+    if isinstance(document, list):
+        for row in cast("list[object]", document):
+            limits.update(_monolith_limits(row))
+    elif isinstance(document, dict):
+        fields = cast("dict[str, object]", document)
+        path = fields.get("path", fields.get("file"))
+        if isinstance(path, str) and path.endswith(".py"):
+            loc = _baseline_loc(fields)
+            assert loc is not None and loc > 0, f"Нет исходного LOC для {path}"
+            limits[path] = loc
+        for key, entry in fields.items():
+            if key.endswith(".py"):
+                loc = _baseline_loc(entry)
+                assert loc is not None and loc > 0, f"Нет исходного LOC для {key}"
+                limits[key] = loc
+            elif isinstance(entry, (dict, list)):
+                limits.update(_monolith_limits(entry))
+    return limits
+
+
+def _bridge_429_monolith_limits() -> dict[str, int]:
+    """Использует зафиксированный baseline, а при его отсутствии — потолки волны."""
+    baseline = ROOT / ".ai-team/runs/bridge-429-log-fix-20261230/baseline-monoliths.json"
+    if not baseline.is_file():
+        return _BRIDGE_429_FALLBACK_LIMITS
+    raw: object = json.loads(baseline.read_text(encoding="utf-8"))
+    limits = _monolith_limits(raw)
+    assert limits, f"В {baseline} нет исходных размеров монолитов"
+    return limits
+
+
+def test_bridge_429_log_fix_mmod_bounds_and_boundaries() -> None:
+    """Проверяет границы новых модулей и запрещает рост монолитов."""
+    new_modules = (
+        "core/attempt_attribution.py",
+        "core/refusal_log.py",
+        "core/quarantine_projection.py",
+    )
+    near_cap_modules = (
+        "core/sq_route_gate.py",
+        "core/sq_health_owner.py",
+        "core/model_penalty_sq.py",
+        "core/stdio_resident/sse_error_bridge.py",
+    )
+    for rel_path, limit in _bridge_429_monolith_limits().items():
+        path = ROOT / rel_path
+        assert path.is_file(), f"Нет файла {rel_path}"
+        loc = path.read_text(encoding="utf-8").count("\n")
+        assert loc <= limit, f"{rel_path}: {loc} LOC > {limit}"
+
+    for rel_path in new_modules + near_cap_modules:
+        path = ROOT / rel_path
+        assert path.is_file(), f"Нет файла {rel_path}"
+        loc = _line_count(path)
+        assert loc <= MAX_MODULE_LOC, f"{rel_path}: {loc} LOC > {MAX_MODULE_LOC}"
+
+    violations = [
+        violation
+        for rel_path in new_modules
+        for violation in _collect_core_boundary_violations(rel_path)
+    ]
+    assert not violations, f"Нарушены границы core: {violations}"
