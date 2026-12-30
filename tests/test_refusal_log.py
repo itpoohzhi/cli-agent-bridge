@@ -241,3 +241,15 @@ def test_large_refusal_burst() -> None:
         assert len(line.encode("utf-8")) <= budget
     p99 = sorted(samples)[ceil(len(samples) * 0.99) - 1]
     assert p99 < 50_000_000, f"p99={p99 / 1_000_000:.1f} мс"
+
+
+def test_server_handler_log_message_handles_percent_without_args(monkeypatch: pytest.MonkeyPatch) -> None:
+    import server
+
+    recorded: list[str] = []
+    monkeypatch.setattr(server, "_log", recorded.append)
+    handler = object.__new__(server.Handler)
+    payloads = ("%", "%s", "%(k)s", "100% of quota used")
+    for payload in payloads:
+        handler.log_message(payload)
+    assert recorded == [f"http {p}" for p in payloads]
