@@ -9,6 +9,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal, cast
 
+from core.stdio_resident.cross_item_guard import read_strict_cross_item_guard_flag
+
 LedgerMode = Literal["active", "shadow", "legacy"]
 _MODES: dict[str, LedgerMode] = {"shadow": "shadow", "legacy": "legacy"}
 _OPEN_TAG, _CLOSE_TAG = "<tool_call>", "</tool_call>"
@@ -40,6 +42,7 @@ class BridgeTurnConfig:
     max_ledger_entries: int = 1024
     strict_epoch: bool = True
     max_open_items: int = 128
+    strict_cross_item_guard: bool = False
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> BridgeTurnConfig:
         src: Mapping[str, str] = os.environ if env is None else env
@@ -47,7 +50,8 @@ class BridgeTurnConfig:
                    _parse_positive_int(src.get("BRIDGE_ITEM_MAX_BYTES"), 131072),
                    _parse_positive_int(src.get("BRIDGE_LEDGER_MAX_ENTRIES"), 1024),
                    _parse_bool(src.get("BRIDGE_FSM_STRICT_EPOCH"), True),
-                   _parse_positive_int(src.get("BRIDGE_MAX_OPEN_ITEMS"), 128))
+                   _parse_positive_int(src.get("BRIDGE_MAX_OPEN_ITEMS"), 128),
+                   read_strict_cross_item_guard_flag(src))
 @dataclass(frozen=True, slots=True)
 class ParsedToolCall:
     name: str
@@ -160,8 +164,9 @@ class ItemXmlFramer:
                 if state.in_call:
                     self.saw_open_tag = True
         return out
-    def close_item(self, item_id: str) -> None:
-        self._states.pop(item_id, None)
+    def close_item(self, item_id: str) -> bool:
+        state = self._states.pop(item_id, None)
+        return bool(state is not None and state.in_call)
     def active_item_count(self) -> int:
         return len(self._states)
 def _call_payload_hash(call: ParsedToolCall) -> str:
