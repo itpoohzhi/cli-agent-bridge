@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,13 @@ import pytest
 from core import sq_bundle_readback as readback
 from core.sq_bundle_readback import FrameMatch, FrameMatchKind, match_frame
 from core.sq_bundle_receipt import BundleIdentity, WriteReceipt
+from core.sq_bundle_store import BundleState, CommitStatus, HealthBundleStore
+from core.sq_checkpoint import CheckpointEntry, CheckpointEnvelope
+from core.sq_seed import StaleProbe, detect_stale_probes, seed_from_v1
+from core.sq_types import HealthState, PairKey
+from deploy.rollout_model import Generation
+from deploy.sq_cutover import CutoverPhase, commit_cutover, prepare_cutover
+from tests.sq_test_support import sq_isolation as sq_isolation
 
 _FRAME = b'{"seq":7}'
 _IDENTITY = BundleIdentity("test", "blue", "boot", 1, 7, 2, "seal")
@@ -213,3 +221,78 @@ def test_partial_io_failure_closes_descriptor(
     with pytest.raises(OSError) as caught:
         os.fstat(descriptors[0])
     assert caught.value.errno == errno.EBADF
+
+
+def _make_gen(root: Path, colour: str) -> Generation:
+    state = root / "hub" / colour
+    adm = state / "admission"
+    return Generation(
+        colour, 19882 if colour == "blue" else 19883, state,
+        root / f"{colour}.plist", root / f"{colour}-release", state / "workspace",
+        300, quota_cache_path=adm / "cooldowns.v2.json", sq_checkpoint_path=adm / "health.v2.json",
+    )
+
+
+@pytest.mark.usefixtures("sq_isolation")
+def test_cutover_bundle_readback_and_stale_probes(tmp_path: Path) -> None:
+    """После cutover байты health.v2.json сходятся, а stale_probes детектируются без мутации."""
+    now, epoch = 1_800_000_000.0, 7
+    donor, candidate = _make_gen(tmp_path / "cut", "blue"), _make_gen(tmp_path / "cut", "green")
+    assert donor.quota_cache_path is not None and donor.sq_checkpoint_path is not None
+    assert candidate.quota_cache_path is not None and candidate.sq_checkpoint_path is not None
+    donor.quota_cache_path.parent.mkdir(parents=True, exist_ok=True)
+    donor.quota_cache_path.write_text("{}")
+    records = (
+        CheckpointEntry(PairKey("claude-sonnet-5-6", "agy"), HealthState.LIVE, 0, 0.0, 0.0, epoch, 1, quarantine_started_at_s=0.0),
+        CheckpointEntry(PairKey("expired-q", "route"), HealthState.QUARANTINED, 1, now + 1200.0, now - 600.0, epoch, 2, quarantine_started_at_s=now - 60.0),
+        CheckpointEntry(PairKey("fresh-live", "route"), HealthState.LIVE, 0, 0.0, now - 10.0, epoch, 3, quarantine_started_at_s=0.0),
+    )
+    bundle = BundleState("hub", "blue", epoch, "donor-rb", 0, CheckpointEnvelope("donor-rb", epoch, now, records), {}, {}, epoch - 1)
+    assert HealthBundleStore(donor.sq_checkpoint_path).save_atomic(bundle) is CommitStatus.COMMITTED
+    started = time.monotonic()
+    prepared = prepare_cutover(donor, candidate, now_s=now)
+    loaded = HealthBundleStore(candidate.sq_checkpoint_path).load(now)
+    assert loaded is not None
+    assert commit_cutover(prepared, lambda: loaded, lambda _gen: None, now_s=now) is CutoverPhase.CUT
+    assert time.monotonic() - started < 5.0
+    raw = candidate.sq_checkpoint_path.read_bytes()
+    ident = BundleIdentity(loaded.profile, loaded.colour, loaded.boot_id, 1, loaded.epoch, loaded.seq, loaded.seal)
+    receipt = WriteReceipt(ident, len(raw), hashlib.sha256(raw).digest())
+    assert match_frame(candidate.sq_checkpoint_path, receipt, max_bytes=len(raw), chunk_bytes=1024) == FrameMatch(FrameMatchKind.MATCH, len(raw))
+    truncated, mutated = tmp_path / "truncated", tmp_path / "mutated"
+    truncated.write_bytes(raw[:-1])
+    mutated.write_bytes(raw[:-1] + (b"}" if raw[-1:] != b"}" else b" "))
+    assert match_frame(truncated, receipt, max_bytes=len(raw), chunk_bytes=256).kind is FrameMatchKind.INCOMPLETE
+    assert match_frame(mutated, receipt, max_bytes=len(raw), chunk_bytes=256).kind is FrameMatchKind.MISMATCH
+    expected_stale = (
+        StaleProbe("claude-sonnet-5-6@agy", "LIVE", 0.0, "missing_probe"),
+        StaleProbe("expired-q@route", "QUARANTINED", now - 600.0, "expired_probe"),
+    )
+    assert detect_stale_probes(loaded.checkpoint, now_s=now, max_probe_age_s=300.0) == expected_stale
+    assert candidate.sq_checkpoint_path.read_bytes() == raw
+    seed_target = _make_gen(tmp_path / "seed", "green")
+    assert seed_target.quota_cache_path is not None and seed_target.sq_checkpoint_path is not None
+    seeded = seed_from_v1(donor.quota_cache_path, seed_target.quota_cache_path, seed_target.sq_checkpoint_path,
+                          now_s=now, donor_checkpoint_path=donor.sq_checkpoint_path)
+    assert seeded.stale_probes == expected_stale
+
+
+def test_detect_stale_probes_empty_and_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Проверка пустого checkpoint, порога BRIDGE_SQ_STALE_PROBE_MAX_AGE_S и невалидного порога."""
+    now = 1_800_000_000.0
+    assert detect_stale_probes(None, now_s=now) == ()
+    entries = (
+        CheckpointEntry(PairKey("claude-sonnet-5-6", "agy"), HealthState.LIVE, 0, 0.0, 0.0, 1, 1, quarantine_started_at_s=0.0),
+        CheckpointEntry(PairKey("mid-age", "route"), HealthState.LIVE, 0, 0.0, now - 120.0, 1, 2, quarantine_started_at_s=0.0),
+        CheckpointEntry(PairKey("fresh", "route"), HealthState.LIVE, 0, 0.0, now - 30.0, 1, 3, quarantine_started_at_s=0.0),
+    )
+    env = CheckpointEnvelope("boot", 1, now, entries)
+    monkeypatch.setenv("BRIDGE_SQ_STALE_PROBE_MAX_AGE_S", "60")
+    assert detect_stale_probes(env, now_s=now) == (
+        StaleProbe("claude-sonnet-5-6@agy", "LIVE", 0.0, "missing_probe"),
+        StaleProbe("mid-age@route", "LIVE", now - 120.0, "expired_probe"),
+    )
+    monkeypatch.setenv("BRIDGE_SQ_STALE_PROBE_MAX_AGE_S", "300")
+    assert detect_stale_probes(env, now_s=now) == (StaleProbe("claude-sonnet-5-6@agy", "LIVE", 0.0, "missing_probe"),)
+    with pytest.raises(ValueError, match="Invalid SQ threshold"):
+        _ = detect_stale_probes(env, now_s=now, max_probe_age_s=0.0)

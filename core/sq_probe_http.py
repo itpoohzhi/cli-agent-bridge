@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from http.client import HTTPException
 from math import isfinite
 from typing import cast, override
 from uuid import uuid4
@@ -17,6 +18,16 @@ from core.sq_types import Outcome, ProbeResult
 ProbeSender = Callable[
     [ProbeTarget, dict[str, object], float], tuple[int, dict[str, str], str]
 ]
+MAX_PROBE_BODY_BYTES = 65536
+_MAX_REASONING_NODES = 32
+
+
+class ProbeResponseError(OSError):
+    """Отказ разбора ответа пробы с безопасным кодом причины."""
+
+    def __init__(self, message: str, reason_code: str) -> None:
+        super().__init__(message)
+        self.reason_code: str = reason_code
 
 
 def build_probe_session_id() -> str:
@@ -101,6 +112,8 @@ def execute_probe_request(
             retry_after_s = _retry_after_seconds(headers, body, now_s)
     except TimeoutError:
         outcome, detail = Outcome.FAIL_TIMEOUT, "probe_timeout"
+    except ProbeResponseError as exc:
+        outcome, detail = Outcome.FAIL_TRANSPORT, exc.reason_code
     except OSError:
         outcome, detail = Outcome.FAIL_TRANSPORT, "probe_transport_error"
     target.check_cancelled()
@@ -137,6 +150,18 @@ class PassthroughProbeAdapter(ProbeBackendAdapter):
         )
 
 
+def probe_failure_reason(exc: Exception) -> str:
+    """Отображает исключение пробы в безопасный код без текста ошибки."""
+    if isinstance(exc, ProbeResponseError):
+        return exc.reason_code
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, ProbeUnavailable):
+        return "unavailable"
+    is_wire_error = isinstance(exc, OSError | HTTPException)
+    return "transport_error" if is_wire_error else "probe_error"
+
+
 def _probe_frames(body: str) -> list[object]:
     if not body.lstrip().startswith("data:"):
         decoded: object = cast(object, json.loads(body))
@@ -153,63 +178,119 @@ def _probe_frames(body: str) -> list[object]:
     return frames
 
 
-def _inspect_probe_choice(raw_choice: object) -> tuple[bool, bool] | None:
-    """Проверяет choice и возвращает наличие текста и признак завершения."""
+@dataclass
+class _ProbeEvidence:
+    """Признаки генерации, накопленные по кадрам ответа."""
+
+    has_choice: bool = False
+    finished: bool = False
+    has_text: bool = False
+    usage: object = None
+
+
+def _has_text(value: object) -> bool:
+    """Проверяет наличие непробельного текста."""
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _has_reasoning_details(value: object) -> bool:
+    """Ищет текст не более чем в 32 узлах без обхода вложенности."""
+    if not isinstance(value, list):
+        return False
+    for node in cast(list[object], value)[:_MAX_REASONING_NODES]:
+        fields = cast(dict[str, object], node) if isinstance(node, dict) else {}
+        if any(_has_text(fields.get(key)) for key in ("text", "summary", "content")):
+            return True
+    return False
+
+
+def _provider_refused(base_resp: object) -> bool:
+    """Требует строгий int 0, если провайдер передал status_code."""
+    if not isinstance(base_resp, dict):
+        return False
+    code = cast(dict[str, object], base_resp).get("status_code")
+    if code is None:
+        return False
+    return isinstance(code, bool) or not isinstance(code, int) or code != 0
+
+
+def _collect_choice(raw_choice: object, evidence: _ProbeEvidence) -> str | None:
+    """Дополняет признаки по choice или возвращает код отказа."""
     if not isinstance(raw_choice, dict):
-        return None
+        return "malformed"
     choice = cast(dict[str, object], raw_choice)
-    message_value: object
-    if "message" in choice:
-        message_value = choice["message"]
-    elif "delta" in choice:
-        message_value = choice["delta"]
-    else:
-        message_value = {}
+    message_value = choice.get("message", choice.get("delta", {}))
     if not isinstance(message_value, dict):
-        return None
+        return "malformed"
     message = cast(dict[str, object], message_value)
     if message.get("tool_calls"):
-        return None
-    has_text = any(
-        isinstance(value, str) and bool(value.strip())
-        for value in (message.get("content"), message.get("reasoning_content"))
-    )
-    is_finished = choice.get("finish_reason") in ("stop", "length")
-    return has_text, is_finished
+        return "tool_calls"
+    finish_reason = choice.get("finish_reason")
+    if finish_reason in ("stop", "length"):
+        evidence.finished = True
+    elif finish_reason:
+        return "bad_finish"
+    evidence.has_text |= any(
+        _has_text(message.get(key))
+        for key in ("content", "reasoning", "reasoning_content")
+    ) or _has_reasoning_details(message.get("reasoning_details"))
+    return None
 
 
-def _inspect_probe_frame(frame: object) -> tuple[bool, bool] | None:
-    """Проверяет кадр и агрегирует признаки его choices."""
+def _collect_frame(frame: object, evidence: _ProbeEvidence) -> str | None:
+    """Проверяет конверт кадра и дополняет признаки по его choices."""
     if not isinstance(frame, dict):
+        return "malformed"
+    payload = cast(dict[str, object], frame)
+    if payload.get("error") or _provider_refused(payload.get("base_resp")):
+        return "provider_error"
+    if payload.get("usage") is not None:
+        evidence.usage = payload["usage"]
+    raw_choices = payload.get("choices")
+    if not raw_choices:
         return None
-    frame_obj = cast(dict[str, object], frame)
-    if frame_obj.get("error"):
-        return None
-    choices = cast(Iterable[object], frame_obj.get("choices", ()))
-    text = False
-    finished = False
+    choices = cast(list[object], raw_choices) if isinstance(raw_choices, list) else []
+    if not choices or not isinstance(choices[0], dict):
+        return "empty_choices"
+    evidence.has_choice = True
     for raw_choice in choices:
-        inspected = _inspect_probe_choice(raw_choice)
-        if inspected is None:
-            return None
-        has_text, is_finished = inspected
-        text |= has_text
-        finished |= is_finished
-    return text, finished
+        reason = _collect_choice(raw_choice, evidence)
+        if reason is not None:
+            return reason
+    return None
+
+
+def _generation_reason(evidence: _ProbeEvidence) -> str | None:
+    """Подтверждает генерацию счётчиком токенов или видимым текстом."""
+    usage = evidence.usage
+    fields = cast(dict[str, object], usage) if isinstance(usage, dict) else {}
+    if "completion_tokens" not in fields:
+        return None if evidence.has_text else "no_generation"
+    tokens = fields["completion_tokens"]
+    if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 1:
+        return "zero_or_invalid_tokens"
+    return None
+
+
+def probe_completion_reason(body: str) -> str | None:
+    """Возвращает безопасный код отказа или None для завершённой генерации."""
+    evidence = _ProbeEvidence()
+    try:
+        if len(body.encode("utf-8", "replace")) > MAX_PROBE_BODY_BYTES:
+            return "oversize"
+        for frame in _probe_frames(body):
+            reason = _collect_frame(frame, evidence)
+            if reason is not None:
+                return reason
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return "malformed"
+    if not evidence.has_choice:
+        return "empty_choices"
+    if not evidence.finished:
+        return "bad_finish"
+    return _generation_reason(evidence)
 
 
 def completed_probe_response(body: str) -> bool:
-    """Accept only a completed model response with useful generated output."""
-    try:
-        text = False
-        finished = False
-        for frame in _probe_frames(body):
-            inspected = _inspect_probe_frame(frame)
-            if inspected is None:
-                return False
-            frame_text, frame_finished = inspected
-            text |= frame_text
-            finished |= frame_finished
-        return text and finished
-    except (ValueError, TypeError, AttributeError):
-        return False
+    """Принимает только завершённый ответ модели с подтверждённой генерацией."""
+    return probe_completion_reason(body) is None
