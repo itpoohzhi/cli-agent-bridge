@@ -9,7 +9,6 @@ import traceback
 from collections.abc import Mapping
 from typing import Any, Final, cast
 
-from core import resident_identity as _resident_identity
 from core.attachment_contract import AttachmentError
 from core.log_redaction import redact_log_text
 from core.request_id import current_request_id
@@ -37,8 +36,9 @@ def is_resident_http_boundary_enabled(env: Mapping[str, str] | None = None) -> b
 
 
 def _is_resident_capacity_error(exc: BaseException) -> bool:
-    cls: object = getattr(_resident_identity, "ResidentCapacityRequestError", None)
-    return isinstance(cls, type) and issubclass(cls, ResidentRequestError) and isinstance(exc, cls)
+    from core.context_overflow_wire import ResidentCapacityRequestError
+
+    return isinstance(exc, ResidentCapacityRequestError)
 
 
 def resolve_resident_request_error_wire(exc: ResidentRequestError) -> tuple[int, dict[str, object]]:

@@ -30,9 +30,7 @@ from core.lossless_transport_state import (
     compute_transport_upper_bound_s,
 )
 from core.resident_capacity_envelope import (
-    BUSY_HTTP_STATUS,
     CAPACITY_REVISION_HEADER,
-    PRECONDITION_HTTP_STATUS,
     build_busy_error_wire,
     build_precondition_error_wire,
 )
@@ -52,19 +50,6 @@ _TERMINAL_PHASE_NAMES: frozenset[str] = frozenset(
 )
 _DEFAULT_LOCK = threading.Lock()
 _DEFAULT_COORDINATOR: LosslessTransferCoordinator | None = None
-
-
-def _resolve_event(name: str, fallback: TransferEvent) -> TransferEvent:
-    member = TransferEvent.__members__.get(name)
-    return member if member is not None else fallback
-
-
-def _initial_phase() -> TransferPhase:
-    for name in ("IDLE", "INIT", "READY"):
-        member = TransferPhase.__members__.get(name)
-        if member is not None:
-            return member
-    return next(iter(TransferPhase))
 
 
 def _completed_phase() -> TransferPhase:
@@ -243,14 +228,15 @@ class LosslessTransferCoordinator:
         ack_timeout_s: float,
     ) -> TransferSnapshot:
         """Прогнать один фрейм через BEGIN_FRAME -> FRAME_WRITTEN -> ACK_RECEIVED."""
-        cancel_ev = _resolve_event(
-            "CANCELLED", _resolve_event("CANCEL", TransferEvent.IO_ERROR)
-        )
+        cancel_ev = TransferEvent.CLIENT_ABORT
         if is_cancelled is not None and is_cancelled():
             return step_transfer(snap, cancel_ev)
-        if len(frame) > safe_frame_bytes or not can_start_next_frame(snap):
-            return step_transfer(snap, TransferEvent.IO_ERROR)
-        if int(getattr(snap, "outstanding_ack", 0)) >= MAX_OUTSTANDING_ACK:
+        allowed, reason = can_start_next_frame(snap)
+        if len(frame) > safe_frame_bytes or not allowed:
+            return step_transfer(
+                snap, TransferEvent.IO_ERROR, reason=reason or "frame_rejected"
+            )
+        if snap.outstanding_acks >= MAX_OUTSTANDING_ACK:
             return step_transfer(snap, TransferEvent.IO_ERROR)
         window: list[bytes] = [frame]
         if len(window) > MAX_FRAME_BUFFER_COUNT:
@@ -261,13 +247,13 @@ class LosslessTransferCoordinator:
             written = write_frame(window[0])
             if written < 0:
                 raise OSError("write_frame returned negative byte count")
-            snap = step_transfer(snap, TransferEvent.FRAME_WRITTEN)
+            snap = step_transfer(snap, TransferEvent.FRAME_WRITTEN, delta_bytes=written)
             if is_cancelled is not None and is_cancelled():
                 return step_transfer(snap, cancel_ev)
             elapsed = await_ack(frame_index, ack_timeout_s)
             if elapsed < 0:
                 raise TimeoutError("await_ack returned negative elapsed time")
-            return step_transfer(snap, TransferEvent.ACK_RECEIVED)
+            return step_transfer(snap, TransferEvent.ACK_RECEIVED, delta_wait_s=elapsed)
         except TimeoutError:
             return step_transfer(snap, TransferEvent.WAIT_TIMEOUT)
         except OSError:
@@ -293,11 +279,21 @@ class LosslessTransferCoordinator:
             raise ValueError("timeout budgets must be > 0")
         total_frames = len(frames)
         if total_frames == 0:
-            snap = TransferSnapshot(phase=_completed_phase(), total_frames=0)
+            snap = TransferSnapshot(
+                phase=_completed_phase(),
+                total_frames=0,
+                frames_acked=0,
+                outstanding_acks=0,
+                delivered_bytes=0,
+                accumulated_wait_s=0.0,
+                max_buffer_bytes=MAX_FRAME_BUFFER_COUNT * safe_frame_bytes,
+            )
             self._record_outcome(snap)
             return snap
-        _ = compute_transport_upper_bound_s(total_frames, per_chunk_s)
-        snap = TransferSnapshot(phase=_initial_phase(), total_frames=total_frames)
+        _ = compute_transport_upper_bound_s(
+            total_frames, per_chunk_s=per_chunk_s, ack_timeout_s=ack_timeout_s
+        )
+        snap = TransferSnapshot.initial(total_frames, safe_frame_bytes)
         for frame_index in range(total_frames):
             snap = self._drive_one_frame(
                 snap,
@@ -322,12 +318,11 @@ class LosslessTransferCoordinator:
     ) -> tuple[int, dict[str, object]] | None:
         """Сформировать ``(http_status, wire_payload)`` для отказа допуска."""
         if decision.verdict == AdmissionVerdict.REJECT_BUSY:
-            return (BUSY_HTTP_STATUS, dict(build_busy_error_wire(decision.reason)))
+            return build_busy_error_wire(decision.reason)
         if decision.verdict == AdmissionVerdict.REJECT_PRECONDITION:
-            wire = build_precondition_error_wire(
+            return build_precondition_error_wire(
                 expected_revision or "missing", decision.config_revision
             )
-            return (PRECONDITION_HTTP_STATUS, dict(wire))
         return None
 
 
