@@ -1,0 +1,224 @@
+"""Интеграция native system instructions с resident-контекстом и Codex FSM."""
+
+from __future__ import annotations
+
+# pyright: reportAny=false, reportExplicitAny=false, reportPrivateUsage=false
+
+import json
+import os
+import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock, patch
+
+from core import exec_profile_codex_context as codex
+from core.exec_profile_resident import _resident_context
+from core.exec_profile_types import ExecPlan
+from core.stdio_resident.codex_protocol_fsm import (
+    EffectKind,
+    EventKind,
+    ProtocolEvent,
+    ProtocolPhase,
+    ProtocolState,
+    transition,
+)
+from core.stdio_resident.codex_system_policy import (
+    NATIVE_SYSTEM_INSTRUCTIONS_ENV,
+    compute_codex_policy_fp,
+    read_native_system_flag,
+)
+from core.stdio_resident.codex_tool_suppression import (
+    SUPPRESSION_BASE_INSTRUCTIONS,
+    SUPPRESSION_DEVELOPER_INSTRUCTIONS,
+)
+from core.stdio_resident.types import SLOT_PROFILE_TOOLS_SUPPRESSED
+
+
+def _context(caller: str = "Policy v1") -> dict[str, Any]:
+    return {
+        "model": "gpt-5",
+        "cwd": "/tmp",
+        "suppress_builtin_tools": True,
+        "codex_caller_system": caller,
+        "_full_prompt_fallback": f"[system]\n{caller}\n\n[user]\nHello",
+    }
+
+
+def _thread_params(ctx: dict[str, Any], zc: bool = False) -> dict[str, Any]:
+    event = codex._thread_event(ctx, zc)
+    match event:
+        case ProtocolEvent(EventKind.START_THREAD, params):
+            return dict(params)
+        case _:
+            raise AssertionError("Expected START_THREAD")
+
+
+class _Driver:
+    """Реальный FSM; транспорт и подтверждение thread/start выполняются в памяти."""
+
+    def __init__(self) -> None:
+        self._state = ProtocolState(phase=ProtocolPhase.THREAD_READY)
+        self._tls = SimpleNamespace(ctx=SimpleNamespace(
+            bound_handle=None, turn_proof=None, commentary_tracker=None,
+        ))
+        self._last_turn_state = None
+        self.frames: list[dict[str, Any]] = []
+
+    def _ctx(self) -> Any:
+        return self._tls.ctx
+
+    def _lookup_handle_state(self, handle: Any) -> Any:
+        return self._ctx()
+
+    def _apply(self, event: ProtocolEvent) -> Any:
+        result: Any = transition(self._state, event)
+        if isinstance(result, tuple):
+            self._state, effects = result[:2]
+            return effects
+        self._state = result.state if hasattr(result, "state") else result.next_state
+        return result.effects
+
+    def _send_effects(self, handle: Any, effects: Any) -> None:
+        self.frames.extend(effect.payload for effect in effects if effect.kind is EffectKind.SEND_FRAME)
+
+    def _await_phase(self, handle: Any, phase: ProtocolPhase, timeout_s: float) -> bool:
+        if phase is not ProtocolPhase.THREAD_READY or self.frames[-1]["method"] != "thread/start":
+            return False
+        self._state = replace(self._state, phase=phase, thread_id=f"thread-{len(self.frames)}")
+        return True
+
+
+def _prepare(driver: _Driver, ctx: dict[str, Any]) -> bool:
+    return codex.prepare_codex_v2_turn(driver, None, ctx, 1.0, usage_guard_enabled=False)
+
+
+def _input(driver: _Driver, prompt: str, ctx: dict[str, Any]) -> list[dict[str, Any]]:
+    frame = json.loads(codex.encode_codex_v2_turn(driver, prompt, ctx))
+    return frame["params"]["input"]
+
+
+class CodexNativeSystemIntegrationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        env = patch.dict(os.environ, {NATIVE_SYSTEM_INSTRUCTIONS_ENV: "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        flag = patch.object(
+            codex, "read_native_system_flag",
+            side_effect=lambda env: read_native_system_flag(env, dynamic_config_reader=lambda: {}),
+        )
+        flag.start()
+        self.addCleanup(flag.stop)
+        mode = patch.object(codex, "read_commentary_mode", return_value="observe")
+        mode.start()
+        self.addCleanup(mode.stop)
+        legacy = patch.object(
+            codex, "resolve_suppression_developer_instructions",
+            return_value=SUPPRESSION_DEVELOPER_INSTRUCTIONS,
+        )
+        legacy.start()
+        self.addCleanup(legacy.stop)
+
+    def test_default_preserves_legacy_instructions_and_input(self) -> None:
+        os.environ.pop(NATIVE_SYSTEM_INSTRUCTIONS_ENV, None)
+        ctx = _context()
+        params = _thread_params(ctx)
+        self.assertFalse(params["native_system_enabled"])
+        self.assertEqual(params["base_instructions"], SUPPRESSION_BASE_INSTRUCTIONS)
+        self.assertEqual(params["developer_instructions"], SUPPRESSION_DEVELOPER_INSTRUCTIONS)
+        driver = _Driver()
+        self.assertTrue(_prepare(driver, ctx))
+        prompt = ctx["_full_prompt_fallback"]
+        self.assertEqual(_input(driver, prompt, ctx)[0]["text"], prompt)
+
+    def test_native_instructions_and_real_fsm_fingerprint(self) -> None:
+        ctx = _context()
+        params = _thread_params(ctx)
+        dev = SUPPRESSION_DEVELOPER_INSTRUCTIONS + "\n\nPolicy v1"
+        self.assertTrue(params["native_system_enabled"])
+        self.assertEqual(params["base_instructions"], SUPPRESSION_BASE_INSTRUCTIONS)
+        self.assertEqual(params["developer_instructions"], dev)
+        driver = _Driver()
+        self.assertTrue(_prepare(driver, ctx))
+        expected = compute_codex_policy_fp(
+            base_instructions=SUPPRESSION_BASE_INSTRUCTIONS, developer_instructions=dev,
+            suppress_tools=True, zero_canon=False, native_enabled=True,
+        )
+        self.assertEqual(driver._state.policy_fp, expected)
+        self.assertEqual(driver.frames[0]["params"]["developerInstructions"], dev)
+        parts = _input(driver, ctx["_full_prompt_fallback"], ctx)
+        self.assertEqual(parts[0]["text"], "[user]\nHello")
+
+    def test_warm_policy_drift_6c1b7f64(self) -> None:
+        driver = _Driver()
+        self.assertTrue(_prepare(driver, _context()))
+        first_fp = driver._state.policy_fp
+        first_id = driver._state.thread_id
+        self.assertTrue(first_fp)
+        self.assertTrue(_prepare(driver, _context()))
+        self.assertEqual(len(driver.frames), 1)
+        self.assertEqual(driver._state.thread_id, first_id)
+        self.assertEqual(driver._state.policy_fp, first_fp)
+        self.assertTrue(_prepare(driver, _context("Policy v2")))
+        self.assertEqual([frame["method"] for frame in driver.frames], ["thread/start"] * 2)
+        self.assertNotEqual(driver._state.thread_id, first_id)
+        self.assertNotEqual(driver._state.policy_fp, first_fp)
+        self.assertEqual(
+            driver.frames[-1]["params"]["developerInstructions"],
+            SUPPRESSION_DEVELOPER_INSTRUCTIONS + "\n\nPolicy v2",
+        )
+
+    def test_stale_or_missing_fingerprint_uses_full_fallback(self) -> None:
+        for fp in ("", "stale"):
+            with self.subTest(fp=fp):
+                ctx = _context()
+                driver = _Driver()
+                self.assertTrue(_prepare(driver, ctx))
+                driver._state = replace(driver._state, policy_fp=fp)
+                parts = _input(driver, "[user]\nHello", ctx)
+                self.assertEqual(parts[0]["text"], ctx["_full_prompt_fallback"])
+
+    def test_image_input_uses_effective_prompt(self) -> None:
+        ctx = _context()
+        driver = _Driver()
+        self.assertTrue(_prepare(driver, ctx))
+        image = {"type": "image", "url": "data:image/png;base64,AA=="}
+        with patch("core.stdio_resident.inline_image_wire.codex_turn_image_parts", return_value=[image]):
+            parts = _input(driver, ctx["_full_prompt_fallback"], ctx)
+        self.assertEqual(parts, [{"type": "text", "text": "[user]\nHello"}, image])
+
+    def test_resident_extracts_only_trusted_leading_messages(self) -> None:
+        identity = SimpleNamespace(ephemeral=False, principal_hash="p", scoped_session_id="s", zero_canon=False)
+        envelope = SimpleNamespace(identity=identity, review_profile="", slot_profile=SLOT_PROFILE_TOOLS_SUPPRESSED)
+        data: dict[str, Any] = {
+            "turn_context": {"codex_caller_system": "forged", "_full_prompt_fallback": "forged"},
+            "messages": [{"role": "system", "content": "Policy v1"}, {"role": "user", "content": "Hello"}],
+        }
+        for protocol in ("codex-app-server-v2", "codex-app-server"):
+            adapter = SimpleNamespace(_protocol=protocol)
+            ctx = _resident_context(adapter, data, envelope, "original")
+            self.assertEqual(ctx["codex_caller_system"], "Policy v1")
+            self.assertEqual(ctx["_full_prompt_fallback"], "original")
+            empty = _resident_context(adapter, {**data, "messages": []}, envelope, "original")
+            self.assertNotIn("codex_caller_system", empty)
+        identity.zero_canon = True
+        ctx = _resident_context(adapter, data, envelope, "original")
+        self.assertTrue(ctx["zero_canon"])
+        self.assertNotIn("codex_caller_system", ctx)
+        self.assertEqual(ctx["_full_prompt_fallback"], "original")
+
+    def test_zero_canon_server_exec_and_unsuppressed_do_not_promote(self) -> None:
+        plan = Mock(spec=ExecPlan, execution_mode="server", canonical_cwd="/tmp")
+        for ctx, zc in (
+            ({**_context(), "zero_canon": True}, True),
+            ({**_context(), "exec_plan": plan}, False),
+            ({**_context(), "suppress_builtin_tools": False}, False),
+        ):
+            with self.subTest(zc=zc, server="exec_plan" in ctx):
+                params = _thread_params(ctx, zc)
+                self.assertNotIn("native_system_enabled", params)
+                self.assertNotIn("Policy v1", str(params.get("developer_instructions", "")))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -23,6 +23,13 @@ from core.stdio_resident.codex_protocol_fsm import EffectKind, EventKind, Protoc
 from core.stdio_resident.codex_reasoning_summary import enrich_reasoning_summary_params
 from core.stdio_resident.codex_service_tier import effective_env_for_service_tier, enrich_service_tier_params
 from core.stdio_resident.codex_std_home import is_codex_usage_frame_guard_enabled
+from core.stdio_resident.codex_system_policy import (
+    compose_codex_instructions,
+    compute_codex_policy_fp,
+    read_native_system_flag,
+    should_restart_for_policy_drift,
+    strip_leading_system_block,
+)
 from core.stdio_resident.codex_tool_suppression import (
     SUPPRESSION_BASE_INSTRUCTIONS,
     build_codex_suppression_config,
@@ -87,7 +94,34 @@ def _desired_suppress_tools(ctx: Mapping[str, Any], zc: bool, *, fallback: bool 
     return raw is True
 
 
-def _thread_event(ctx: Mapping[str, Any], zc: bool) -> ProtocolEvent:
+def _suppression_env(env: Mapping[str, str] | None) -> Mapping[str, str] | None:
+    # При явном service tier в eff_env остаются только ключи tier.
+    return ChainMap(dict(env), os.environ) if env is not None else None
+
+
+def _resolve_suppression_bundle(
+    ctx: Mapping[str, Any], params: Mapping[str, Any], eff_env: Mapping[str, str] | None,
+) -> tuple[bool, Any, Any, str]:
+    """Вычисляет эффективные инструкции и их отпечаток без изменения контекста."""
+    native_enabled = read_native_system_flag(eff_env)
+    raw_caller = ctx.get("codex_caller_system")
+    caller_system = raw_caller if isinstance(raw_caller, str) else ""
+    base_default, dev_default = compose_codex_instructions(
+        base_suppression=SUPPRESSION_BASE_INSTRUCTIONS,
+        dev_suppression=resolve_suppression_developer_instructions(),
+        caller_system=caller_system, native_enabled=native_enabled,
+    )
+    base_inst = params.get("base_instructions", base_default)
+    dev_inst = params.get("developer_instructions", dev_default)
+    policy_fp = compute_codex_policy_fp(
+        base_instructions=base_inst if isinstance(base_inst, str) else None,
+        developer_instructions=dev_inst if isinstance(dev_inst, str) else None,
+        suppress_tools=True, zero_canon=False, native_enabled=native_enabled,
+    )
+    return native_enabled, base_inst, dev_inst, policy_fp
+
+
+def _thread_event_and_policy(ctx: Mapping[str, Any], zc: bool) -> tuple[ProtocolEvent, str]:
     ctx_env = _mapping(ctx.get("env"))
     eff_env = effective_env_for_service_tier(ctx_env)
     flag_state = read_live_fast_flag(eff_env)
@@ -97,18 +131,46 @@ def _thread_event(ctx: Mapping[str, Any], zc: bool) -> ProtocolEvent:
     params["exec_plan"] = plan if (is_server_exec_plan(plan) and not zc) else None
     suppress = _desired_suppress_tools(ctx, zc)
     params["suppress_tools"] = suppress
+    policy_fp = ""
     if suppress and not zc and not is_server_exec_plan(plan):
-        # При явном service tier в eff_env остаются только ключи tier.
-        if eff_env is not None:
-            eff_env = ChainMap(dict(eff_env), os.environ)
+        eff_env = _suppression_env(eff_env)
         suppression_cfg = build_codex_suppression_config(eff_env)
         params["config"] = suppression_cfg
         params["suppression_config"] = suppression_cfg
-        _ = params.setdefault("base_instructions", SUPPRESSION_BASE_INSTRUCTIONS)
-        _ = params.setdefault("developer_instructions", resolve_suppression_developer_instructions())
+        native_enabled, base_inst, dev_inst, policy_fp = _resolve_suppression_bundle(ctx, params, eff_env)
+        _ = params.setdefault("base_instructions", base_inst)
+        _ = params.setdefault("developer_instructions", dev_inst)
+        params["native_system_enabled"] = native_enabled
     if is_server_exec_plan(plan) and not zc and isinstance(plan, ExecPlan):
         params["cwd"] = plan.canonical_cwd or params.get("cwd")
-    return ProtocolEvent(EventKind.START_THREAD, params, flag_state=flag_state)
+    return ProtocolEvent(EventKind.START_THREAD, params, flag_state=flag_state), policy_fp
+
+
+def _thread_event(ctx: Mapping[str, Any], zc: bool) -> ProtocolEvent:
+    return _thread_event_and_policy(ctx, zc)[0]
+
+
+def _can_reuse_standard_thread(
+    state: Any, ctx: Mapping[str, Any], suppressed: bool, desired_suppress: bool, desired_fp: str,
+) -> bool:
+    if not suppressed and not desired_suppress:
+        return not ctx.get("new_thread")
+    override_inst = ctx.get("developer_instructions")
+    override_without_directive = (
+        isinstance(override_inst, str) and bool(override_inst)
+        and COMMENTARY_NO_STOP_DIRECTIVE not in override_inst
+    )
+    desired_enforce = bool(desired_suppress and read_commentary_mode() == "enforce")
+    prompt_drifted = bool(
+        suppressed and desired_suppress and not override_without_directive
+        and getattr(state, "developer_instructions_enforce", False) != desired_enforce
+    )
+    drifted = should_restart_for_policy_drift(
+        state_policy_fp=str(getattr(state, "policy_fp", "") or ""), desired_policy_fp=desired_fp,
+        state_suppress=suppressed, desired_suppress=desired_suppress,
+        explicit_new_thread=bool(ctx.get("new_thread")),
+    )
+    return not (drifted or prompt_drifted)
 
 
 def prepare_codex_v2_turn(
@@ -123,28 +185,21 @@ def prepare_codex_v2_turn(
     state = driver._state
     if state.phase is ProtocolPhase.IDLE:
         return False
-    if (not server_exec and not is_server_exec_plan(state.exec_plan)
-            and not zc and not state.zero_canon and state.thread_id is not None):
-        suppressed = bool(state.suppress_tools)
-        # Новый thread/start не отменяет запреты из стартового argv процесса.
-        if suppressed and not desired_suppress:
-            return False
-        allow_inst = bool(desired_suppress and not zc and not is_server_exec_plan(ctx.get("exec_plan")))
-        override_inst = ctx.get("developer_instructions")
-        override_without_directive = (
-            isinstance(override_inst, str) and bool(override_inst)
-            and COMMENTARY_NO_STOP_DIRECTIVE not in override_inst
-        )
-        desired_enforce = bool(allow_inst and read_commentary_mode() == "enforce")
-        prompt_drifted = bool(
-            suppressed and desired_suppress
-            and not override_without_directive
-            and getattr(state, "developer_instructions_enforce", False) != desired_enforce
-        )
-        if suppressed == desired_suppress and not ctx.get("new_thread") and not prompt_drifted:
-            return True
+    event = None
     try:
-        effects = driver._apply(_thread_event(ctx, zc))
+        if (not server_exec and not is_server_exec_plan(state.exec_plan)
+                and not zc and not state.zero_canon and state.thread_id is not None):
+            suppressed = bool(state.suppress_tools)
+            # Новый thread/start не отменяет запреты из стартового argv процесса.
+            if suppressed and not desired_suppress:
+                return False
+            desired_fp = ""
+            if suppressed and desired_suppress:
+                # При drift отправляем именно событие, по которому вычислен отпечаток.
+                event, desired_fp = _thread_event_and_policy(ctx, zc)
+            if _can_reuse_standard_thread(state, ctx, suppressed, desired_suppress, desired_fp):
+                return True
+        effects = driver._apply(event if event is not None else _thread_event(ctx, zc))
         if driver._state.phase is ProtocolPhase.FAILED:
             return False
         driver._send_effects(handle, effects)
@@ -156,6 +211,25 @@ def prepare_codex_v2_turn(
         return ok
     except Exception:
         return False
+
+
+def _effective_turn_prompt(
+    state: Any, prompt: str, ctx: Mapping[str, Any], zc: bool, eff_env: Mapping[str, str] | None,
+) -> str:
+    if zc or is_server_exec_plan(ctx.get("exec_plan")) or not bool(getattr(state, "suppress_tools", False)):
+        return prompt
+    caller_system = ctx.get("codex_caller_system")
+    if not isinstance(caller_system, str) or not caller_system.strip():
+        return prompt
+    native_enabled, _, _, expected_fp = _resolve_suppression_bundle(
+        ctx, build_thread_params(ctx, zc), _suppression_env(eff_env),
+    )
+    if not native_enabled:
+        return prompt
+    if getattr(state, "policy_fp", "") == expected_fp:
+        return strip_leading_system_block(prompt, caller_system)
+    fallback = ctx.get("_full_prompt_fallback")
+    return fallback if isinstance(fallback, str) else prompt
 
 
 def encode_codex_v2_turn(driver: Any, prompt: str, turn_context: Mapping[str, Any] | None) -> bytes:
@@ -170,8 +244,9 @@ def encode_codex_v2_turn(driver: Any, prompt: str, turn_context: Mapping[str, An
     zc = _zero_canon(ctx, driver._state.zero_canon)
     eff_env = effective_env_for_service_tier(_mapping(ctx.get("env")))
     flag_state = read_live_fast_flag(eff_env)
+    eff_prompt = _effective_turn_prompt(driver._state, prompt, ctx, zc, eff_env)
     params = enrich_service_tier_params(
-        build_turn_params(prompt, ctx, zc), explicit=ctx.get("service_tier"),
+        build_turn_params(eff_prompt, ctx, zc), explicit=ctx.get("service_tier"),
         fallback_model=driver._state.requested_model, env=eff_env, flag_state=flag_state,
     )
     # Инцидент req_1b4dea97c6091a1f: без `summary` app-server не стримит reasoning-сводки,
@@ -179,16 +254,14 @@ def encode_codex_v2_turn(driver: Any, prompt: str, turn_context: Mapping[str, An
     params = enrich_reasoning_summary_params(params, explicit=ctx.get("reasoning_summary"))
     image_parts = codex_turn_image_parts(ctx.get("images"), ctx.get("turn_sandbox"))
     if image_parts:
-        params["input"] = [{"type": "text", "text": prompt}, *image_parts]
+        params["input"] = [{"type": "text", "text": eff_prompt}, *image_parts]
     plan = ctx.get("exec_plan")
     params["exec_plan"] = plan if (is_server_exec_plan(plan) and not zc) else None
     # Сохраняем форму события для старых состояний без поля suppress_tools и без явной политики.
     previous = getattr(driver._state, "suppress_tools", None)
     if previous is not None or zc or is_server_exec_plan(plan) or "suppress_builtin_tools" in ctx:
         params["suppress_tools"] = _desired_suppress_tools(ctx, zc, fallback=bool(previous))
-    tracker = select_commentary_tracker(
-        slot.commentary_tracker, is_continuation=bool(ctx.get("_commentary_continuation"))
-    )
+    tracker = select_commentary_tracker(slot.commentary_tracker, is_continuation=bool(ctx.get("_commentary_continuation")))
     effects = driver._apply(ProtocolEvent(
         EventKind.START_TURN, params, flag_state=flag_state, track_commentary=tracker is not None,
     ))
