@@ -9,6 +9,7 @@ from typing import ClassVar, Protocol, cast
 
 from core.exec_profile_config import is_coder_unrestricted_enabled
 from core.exec_profile_types import ExecPlan as ExecPlan
+from core.stdio_resident.codex_mcp_wire import NativeMcpBinding, NativeMcpTurnPlan, reduce_native_mcp_notification
 from core.stdio_resident.codex_tool_suppression import build_codex_suppression_config
 
 _TOOL_METHODS = frozenset((
@@ -106,6 +107,10 @@ class _Payload(_Dataclass, Protocol):
     def payload(self) -> Mapping[str, object]: ...
 
 
+def _with_mcp[S: _State](state: S, binding: NativeMcpBinding) -> S:
+    return cast("Callable[..., S]", replace)(state, native_mcp=binding)
+
+
 def _mapping(value: object) -> Mapping[str, object]:
     return cast(Mapping[str, object], value) if isinstance(value, Mapping) else {}
 
@@ -151,6 +156,11 @@ def _policy_frame[E: _Payload](
         )
         suppression_cfg = event_payload.get("suppression_config") if event_payload is not None else None
         params["config"] = _merge_suppression_config(base_cfg, policy=suppression_cfg)
+        if event_payload is not None and isinstance(raw_plan := event_payload.get("native_mcp_plan"), NativeMcpTurnPlan) and raw_plan.requested and raw_plan.policy is not None:
+            if isinstance(ep_servers := _mapping(event_payload.get("config")).get("mcp_servers"), Mapping):
+                params["config"] = {**_mapping(params.get("config")), "mcp_servers": dict(cast(Mapping[str, object], ep_servers))}
+        else:
+            params["config"] = {k: v for k, v in _mapping(params.get("config")).items() if k != "mcp_servers"}
     frame["params"] = params
     return replace(effect, payload=frame)
 
@@ -190,6 +200,18 @@ def native_notifications[S: _State, E](
             if not is_tool_event(method, params):
                 return handler(state, method, params)
             server = is_server_exec_plan(state.exec_plan)
+            binding = getattr(state, "native_mcp", None)
+            if isinstance(binding, NativeMcpBinding):
+                action, nxt_mcp = reduce_native_mcp_notification(
+                    binding, method, params,
+                    thread_id=state.thread_id, turn_id=state.turn_id,
+                    suppress_tools=state.suppress_tools, zero_canon=state.zero_canon, server_plan=server,
+                )
+                if action in ("noop", "activity"):
+                    return cast("Callable[..., tuple[S, tuple[E, ...]]]", handler)(_with_mcp(state, nxt_mcp), method, params, bridge_mcp_admitted=True)
+                if action == "reject":
+                    code = "zero_canon_tool_event_forbidden" if state.zero_canon else "builtin_tool_event_forbidden"
+                    return fail(state, code, f"forbidden tool: {method}")
             if state.zero_canon or (state.suppress_tools and not server):
                 if params.get("threadId") in (None, state.thread_id):
                     code = "zero_canon_tool_event_forbidden" if state.zero_canon else "builtin_tool_event_forbidden"
