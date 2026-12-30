@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from core.lossless_chunker import iter_ndjson_frames
-from core.resident_capacity_envelope import CapacityEnvelope
+from core.resident_capacity_envelope import CapacityEnvelope, CapacityKind
 
 __all__ = (
     "FramePlan",
@@ -147,11 +147,13 @@ def build_capacity_from_plan(
         raise ValueError("config_revision must be non-empty")
     if delivered_bytes is not None and delivered_bytes < 0:
         raise ValueError("delivered_bytes must be non-negative")
+    if not plan.exceeds_limit:
+        raise ValueError("plan does not exceed max_chunks limit")
     return CapacityEnvelope(
-        config_revision=config_revision,
+        kind=CapacityKind.WIRE_FRAMES,
+        required=plan.total_frames,
+        max_limit=plan.max_chunks,
         safe_frame_bytes=plan.safe_frame_bytes,
-        max_chunks=plan.max_chunks,
-        total_frames=plan.total_frames,
-        raw_utf8_bytes=plan.raw_utf8_bytes,
+        config_revision=config_revision,
         delivered_bytes=delivered_bytes,
     )
