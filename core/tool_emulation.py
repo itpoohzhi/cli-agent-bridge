@@ -21,6 +21,7 @@ from core.tool_call_shape import DEFAULT_MAX_PARALLEL_DEPTH as DEFAULT_MAX_PARAL
 from core.prompt_prefix_stability import PrefixStabilityConfig as PrefixStabilityConfig, _render_message as _render_stable_message, _render_tools_section, assemble_prompt_blocks, compute_tools_budget_overhead as compute_tools_budget_overhead, escape_role_delimiters as escape_role_delimiters
 from core.stream_fsm.repetition_guard import StreamRepetitionGuard
 from core.tool_trailing_semicolon_repair import recover_eof_tool_inner
+from core.tool_eof_multi_recovery import is_eof_multi_recovery_enabled, recover_eof_multi_tool_blocks
 from core.tool_mode import DEFAULT_EMULATE_SPEC, NormalizerModeSpec, NormalizerSinks, ToollessTagPolicy, ToolMode, find_rejected_envelope, rejected_envelope_prefix_len, _tool_choice_none as _tool_choice_none
 from core.stream_tag_prefix import has_tool_prefix_candidate, invoke_normalizable_envelope, partial_prefix_len
 
@@ -1064,6 +1065,38 @@ class ToolCallParser:
             self._buf = recovered[1] + self._buf
             self._drain(final=True)
 
+    def _recover_eof_multi_calls(self, raw: str, open_tag: str, close_tag: str) -> list[dict[str, Any]] | None:
+        """All-or-nothing opt-in EOF recovery with strict envelope and schema checks."""
+        if not self._json_repair_enabled or not is_eof_multi_recovery_enabled() or self._tool_schemas is None:
+            return None
+        slices = recover_eof_multi_tool_blocks(
+            raw, open_tag, close_tag, enabled=True, tool_names=frozenset(self._tool_schemas),
+        )
+        if not slices:
+            return None
+        from core.tool_schema_subset import normalize_tool_schemas, validate_schema_subset
+
+        env_schemas = _envelope_schemas(self._tool_schemas)
+        schemas = normalize_tool_schemas(env_schemas)
+        if schemas is None:
+            return None
+        collected: list[dict[str, Any]] = []
+        for item in slices:
+            verdict = _tce.extract_tool_call_name_strict(item, tool_schemas=env_schemas)
+            if verdict.kind is not _tce.EnvelopeKind.STANDARD:
+                return None
+            parsed = self._parse_active_inner(item, repair=False)
+            if not parsed:
+                return None
+            for call in parsed:
+                cname = call.get("name")
+                if not isinstance(cname, str) or cname not in schemas:
+                    return None
+                if not validate_schema_subset(call.get("arguments"), schemas[cname]).valid:
+                    return None
+            collected.extend(parsed)
+        return collected or None
+
     def finish(self) -> None:
         if self._suppressed:
             return
@@ -1084,6 +1117,8 @@ class ToolCallParser:
             )
             if recovered is not None:
                 self._finish_active_block(recovered, open_tag, close_tag)
+            elif (multi := self._recover_eof_multi_calls(open_tag + inner_so_far, open_tag, close_tag)) is not None:
+                self._emit_parsed_calls(multi)
             elif inner_so_far.strip():
                 if self.strict_live:
                     raise LiveParserError("unclosed tool_call block", error_kind="unclosed_tool_call")
@@ -1938,6 +1973,11 @@ class StreamNormalizer:
             self._buf, self._state, self._tool_buf = "", "text", None
             self._doc += _OPAQUE_BLOCK
             p.flush_recovered_block(recovered, TOOL_CALL_OPEN, TOOL_CALL_CLOSE)
+            return not self._tail_suppressed
+        if p is not None and (multi := p._recover_eof_multi_calls(raw, TOOL_CALL_OPEN, TOOL_CALL_CLOSE)) is not None:
+            self._buf, self._state, self._tool_buf = "", "text", None
+            self._doc += _OPAQUE_BLOCK
+            p._emit_parsed_calls(multi)
             return not self._tail_suppressed
         if self.strict_live:
             self._post_call_state = _tpcp.PostCallFSM.decide(self._post_call_state, _tpcp.PostCallEvent.UNCLOSED_AT_EOF, self._post_call_ctx()).next_state
