@@ -267,6 +267,51 @@ class CodexNativeSystemIntegrationTest(unittest.TestCase):
                 self.assertNotIn("native_system_enabled", params)
                 self.assertNotIn("Policy v1", str(params.get("developer_instructions", "")))
 
+    def test_commentary_continuation_never_clobbered_by_fallback(self) -> None:
+        cases: tuple[tuple[str, bool, dict[str, Any], bool], ...] = (
+            ("default-off", False, {}, False),
+            ("override", True, {"developer_instructions": "Custom override"}, False),
+            ("stale-fp", True, {}, True),
+        )
+        for name, native, extra, stale in cases:
+            with self.subTest(case=name), patch(
+                "core.exec_profile_codex_context.read_native_system_flag", return_value=native,
+            ):
+                ctx: dict[str, Any] = {
+                    **_context(), "codex_caller_system": "Policy", "_full_prompt_fallback": "Turn 1 full", **extra,
+                }
+                driver = _Driver()
+                self.assertTrue(_prepare(driver, ctx))
+                if stale:
+                    driver._state = replace(driver._state, policy_fp="stale")
+                parts = _input(driver, "Continue nudge", {**ctx, "_commentary_continuation": True})
+                self.assertEqual(parts[0]["text"], "Continue nudge")
+
+    def test_native_on_to_off_with_override_restarts_thread(self) -> None:
+        driver = _Driver()
+        ctx: dict[str, Any] = {**_context(), "codex_caller_system": "Policy A"}
+        starts: list[dict[str, Any]] = []
+        original_send = driver._send_effects
+
+        def record(handle: Any, effects: Any) -> Any:
+            for effect in effects:
+                payload = getattr(effect, "payload", None)
+                if isinstance(payload, dict) and payload.get("method") == "thread/start":
+                    starts.append(payload["params"])
+            return original_send(handle, effects)
+
+        flag = "core.exec_profile_codex_context.read_native_system_flag"
+        with patch.object(driver, "_send_effects", side_effect=record):
+            with patch(flag, return_value=True):
+                self.assertTrue(_prepare(driver, ctx))
+            self.assertEqual(driver._state.thread_id, "thread-1")
+            self.assertIn("Policy A", str(starts[-1]))
+            with patch(flag, return_value=False):
+                self.assertTrue(_prepare(driver, {**ctx, "developer_instructions": "Custom override"}))
+        self.assertEqual(driver._state.thread_id, "thread-2")
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(starts[-1]["developerInstructions"], "Custom override")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,7 @@ from core.stdio_resident.gateway_policy import resolve_live_flag_state
 
 NATIVE_SYSTEM_INSTRUCTIONS_ENV: Final[str] = "BRIDGE_CODEX_NATIVE_SYSTEM_INSTRUCTIONS_ENABLED"
 _ROLE_HEADER_RE: Final[re.Pattern[str]] = re.compile(
-    r"\[(?:system|user|assistant|developer|tool(?:\s+result[^\n\]]*)?|attachments)\](?:\r?\n|$)",
+    r"\[(?:system|user|assistant|developer|tool(?:[ \t]+result[^\r\n\]]*)?|attachments)\](?:\r?\n|$)",
     re.IGNORECASE,
 )
 

@@ -112,16 +112,16 @@ def _suppression_env(env: Mapping[str, str] | None) -> Mapping[str, str] | None:
 
 
 def _resolve_suppression_bundle(
-    ctx: Mapping[str, Any], params: Mapping[str, Any], eff_env: Mapping[str, str] | None,
+    ctx: Mapping[str, Any], params: Mapping[str, Any], eff_env: Mapping[str, str] | None, native_enabled: bool | None = None,
 ) -> tuple[bool, Any, Any, str, bool]:
     """Вычисляет эффективные инструкции и их отпечаток без изменения контекста."""
-    native_enabled = read_native_system_flag(eff_env)
+    native_enabled = read_native_system_flag(eff_env) if native_enabled is None else native_enabled
     caller_system = raw if isinstance(raw := ctx.get("codex_caller_system"), str) else ""
     override_dev = params.get("developer_instructions") if "developer_instructions" in params else ctx.get("developer_instructions")
     has_override = ("developer_instructions" in params) or (isinstance(override_dev, str) and bool(override_dev.strip()))
     caller_promoted = bool(native_enabled and not has_override and caller_system.strip())
     gateway_dev = resolve_suppression_developer_instructions()
-    dev_enforce = COMMENTARY_NO_STOP_DIRECTIVE in (override_dev if has_override and isinstance(override_dev, str) else gateway_dev)
+    dev_enforce = bool(not has_override and COMMENTARY_NO_STOP_DIRECTIVE in gateway_dev)
     base_default, dev_default = compose_codex_instructions(
         base_suppression=SUPPRESSION_BASE_INSTRUCTIONS, dev_suppression=gateway_dev,
         caller_system=caller_system, native_enabled=caller_promoted,
@@ -135,7 +135,7 @@ def _resolve_suppression_bundle(
     return caller_promoted, base_inst, dev_inst, policy_fp, dev_enforce
 
 
-def _thread_event_and_policy(ctx: Mapping[str, Any], zc: bool) -> tuple[ProtocolEvent, str, bool]:
+def _thread_event_and_policy(ctx: Mapping[str, Any], zc: bool, native_enabled: bool | None = None) -> tuple[ProtocolEvent, str, bool]:
     ctx_env = _mapping(ctx.get("env"))
     eff_env = effective_env_for_service_tier(ctx_env)
     flag_state = read_live_fast_flag(eff_env)
@@ -149,7 +149,7 @@ def _thread_event_and_policy(ctx: Mapping[str, Any], zc: bool) -> tuple[Protocol
     if suppress and not zc and not is_server_exec_plan(plan):
         eff_env = _suppression_env(eff_env)
         params["config"] = params["suppression_config"] = build_codex_suppression_config(eff_env)
-        caller_promoted, base_inst, dev_inst, policy_fp, dev_enforce = _resolve_suppression_bundle(ctx, params, eff_env)
+        caller_promoted, base_inst, dev_inst, policy_fp, dev_enforce = _resolve_suppression_bundle(ctx, params, eff_env, native_enabled)
         _ = params.setdefault("base_instructions", base_inst)
         _ = params.setdefault("developer_instructions", dev_inst)
         params["native_system_enabled"], params["developer_instructions_enforce"] = caller_promoted, dev_enforce
@@ -164,35 +164,34 @@ def _thread_event(ctx: Mapping[str, Any], zc: bool) -> ProtocolEvent:
 
 def _can_reuse_standard_thread(
     state: Any, ctx: Mapping[str, Any], suppressed: bool, desired_suppress: bool, desired_fp: str,
+    *, thread_native_promoted: bool = False, native_enabled: bool | None = None,
 ) -> bool:
     if not suppressed and not desired_suppress:
         return not ctx.get("new_thread")
     override_inst = ctx.get("developer_instructions")
     override_without_directive = isinstance(override_inst, str) and bool(override_inst) and COMMENTARY_NO_STOP_DIRECTIVE not in override_inst
-    desired_enforce = bool(desired_suppress and read_commentary_mode() == "enforce")
-    prompt_drifted = bool(
-        suppressed and desired_suppress and not override_without_directive
-        and getattr(state, "developer_instructions_enforce", False) != desired_enforce
-    )
+    prompt_drifted = bool(suppressed and desired_suppress and not override_inst  # override отслеживает policy_fp
+                          and getattr(state, "developer_instructions_enforce", False) != (read_commentary_mode() == "enforce"))
+    if override_without_directive and native_enabled is None:
+        native_enabled = read_native_system_flag(_suppression_env(effective_env_for_service_tier(_mapping(ctx.get("env")))))
     drifted = should_restart_for_policy_drift(
-        state_policy_fp="" if override_without_directive and not read_native_system_flag(
-            _suppression_env(effective_env_for_service_tier(_mapping(ctx.get("env"))))
-        ) else str(getattr(state, "policy_fp", "") or ""), desired_policy_fp=desired_fp,
-        state_suppress=suppressed, desired_suppress=desired_suppress,
-        explicit_new_thread=bool(ctx.get("new_thread")),
+        state_policy_fp="" if override_without_directive and not native_enabled and not thread_native_promoted
+        else str(getattr(state, "policy_fp", "") or ""), desired_policy_fp=desired_fp,
+        state_suppress=suppressed, desired_suppress=desired_suppress, explicit_new_thread=bool(ctx.get("new_thread")),
     )
     return not (drifted or prompt_drifted)
 
 
 def _start_and_await_thread(
-    driver: Any, handle: Any, slot: Any, event: ProtocolEvent,
-    ctx: Mapping[str, Any], zc: bool, timeout_s: float,
+    driver: Any, handle: Any, slot: Any, event: ProtocolEvent, ctx: Mapping[str, Any], zc: bool, timeout_s: float,
 ) -> bool:
     effects = driver._apply(event)
     if driver._state.phase is ProtocolPhase.FAILED:
         return False
     driver._send_effects(handle, effects)
     ok = bool(driver._await_phase(handle, ProtocolPhase.THREAD_READY, timeout_s))
+    if ok and (tls := getattr(driver, "_tls", None)) is not None:
+        tls._thread_native_promoted = (driver._state.thread_id, bool(event.payload.get("native_system_enabled", False)))
     if zc and ok:
         rec = TurnProofRecorder(handshake_acked=slot.handshake_acked, clean_home_verified=verify_codex_clean_home(ctx))
         rec.record_thread(driver._state.thread_id or "", driver._state.epoch)
@@ -211,7 +210,7 @@ def prepare_codex_v2_turn(
     if state.phase is ProtocolPhase.IDLE:
         return False
     pin_eligible = desired_suppress and not zc and not server_exec
-    event, desired_fp, caller_promoted = None, "", False
+    event, desired_fp, caller_promoted, native = None, "", False, None
     try:
         if (not server_exec and not is_server_exec_plan(state.exec_plan)
                 and not zc and not state.zero_canon and state.thread_id is not None):
@@ -221,8 +220,10 @@ def prepare_codex_v2_turn(
                 return False
             if suppressed and desired_suppress:
                 # При drift отправляем именно событие, по которому вычислен отпечаток.
-                event, desired_fp, caller_promoted = _thread_event_and_policy(ctx, zc)
-            if _can_reuse_standard_thread(state, ctx, suppressed, desired_suppress, desired_fp):
+                native = read_native_system_flag(_suppression_env(effective_env_for_service_tier(_mapping(ctx.get("env")))))
+                event, desired_fp, caller_promoted = _thread_event_and_policy(ctx, zc, native)
+            if _can_reuse_standard_thread(state, ctx, suppressed, desired_suppress, desired_fp, native_enabled=native,
+                                          thread_native_promoted=((tp := getattr(getattr(driver, "_tls", None), "_thread_native_promoted", None)) is not None and tp[0] == state.thread_id and tp[1] is True)):
                 if pin_eligible:
                     _set_pinned_policy(slot, driver, caller_promoted, desired_fp)
                 return True
@@ -240,18 +241,19 @@ def _effective_turn_prompt(
     driver_state: Any, slot: Any, prompt: str, ctx: Mapping[str, Any],
     zc: bool, eff_env: Mapping[str, str] | None, *, driver: Any = None,
 ) -> str:
-    if zc or is_server_exec_plan(ctx.get("exec_plan")) or not bool(getattr(driver_state, "suppress_tools", False)):
-        return prompt
+    pinned = _read_pinned_policy(slot, driver)
+    _set_pinned_policy(slot, driver, None)
     caller_system = ctx.get("codex_caller_system")
-    if not isinstance(caller_system, str) or not caller_system.strip():
+    if (ctx.get("_commentary_continuation") or zc or is_server_exec_plan(ctx.get("exec_plan"))
+            or not getattr(driver_state, "suppress_tools", False) or not isinstance(caller_system, str) or not caller_system.strip()):
         return prompt
-    if (pinned := _read_pinned_policy(slot, driver)) is not None:
-        caller_promoted, expected_fp = pinned
-    else:
-        caller_promoted, _, _, expected_fp, _ = _resolve_suppression_bundle(
-            ctx, build_thread_params(ctx, zc), _suppression_env(eff_env),
-        )
-    if caller_promoted and getattr(driver_state, "policy_fp", "") == expected_fp:
+    if pinned is None:
+        bundle = _resolve_suppression_bundle(ctx, build_thread_params(ctx, zc), _suppression_env(eff_env))
+        pinned = bundle[0], bundle[3]
+    caller_promoted, expected_fp = pinned
+    if not caller_promoted:
+        return prompt
+    if getattr(driver_state, "policy_fp", "") == expected_fp:
         return strip_leading_system_block(prompt, caller_system)
     return fallback if isinstance(fallback := ctx.get("_full_prompt_fallback"), str) else prompt
 

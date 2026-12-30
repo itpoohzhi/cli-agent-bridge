@@ -97,6 +97,8 @@ class CallerSystemTests(unittest.TestCase):
     def test_strip_exact_block_and_preserve_original_remainder(self) -> None:
         strip = csp.strip_leading_system_block
         self.assertEqual(strip("[system]\nPolicy\n\n[user]\nHello", " Policy "), "[user]\nHello")
+        malformed = "[system]\nPolicy\n[tool\nresult x]\nHello"
+        self.assertEqual(strip(malformed, caller_system="Policy"), malformed)
         self.assertEqual(strip("[system]\nPolicy\n[user]\nHello", "Policy"), "[user]\nHello")
         prompt = "[system]\r\nfirst\r\nsecond\r\n\r\n[user]\r\nhello\r\n"
         self.assertEqual(strip(prompt, "first\nsecond"), "[user]\r\nhello\r\n")
