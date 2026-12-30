@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
@@ -61,7 +62,7 @@ class _Driver:
 
     def __init__(self) -> None:
         self._state = ProtocolState(phase=ProtocolPhase.THREAD_READY)
-        self._tls = SimpleNamespace(ctx=SimpleNamespace(
+        self._tls: SimpleNamespace | threading.local = SimpleNamespace(ctx=SimpleNamespace(
             bound_handle=None, turn_proof=None, commentary_tracker=None,
         ))
         self._last_turn_state = None
@@ -311,6 +312,78 @@ class CodexNativeSystemIntegrationTest(unittest.TestCase):
         self.assertEqual(driver._state.thread_id, "thread-2")
         self.assertEqual(len(starts), 2)
         self.assertEqual(starts[-1]["developerInstructions"], "Custom override")
+
+    def test_native_promoted_survives_thread_handoff_and_interleaved_handles(self) -> None:
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+
+        from core import exec_profile_codex_context as context
+
+        driver, h1, h2 = _Driver(), object(), object()
+        initial, original_send = driver._state, driver._send_effects
+        driver._tls = threading.local()
+        slots = {h: SimpleNamespace(handshake_acked=False, turn_proof=None, state=initial) for h in (h1, h2)}
+        starts: list[dict[str, Any]] = []
+
+        def bind(_driver: Any, handle: Any, _guard: Any = None) -> Any:
+            slot = driver._lookup_handle_state(handle)
+            driver._state = slot.state
+            return slot
+
+        def record(handle: Any, effects: Any) -> Any:
+            payloads = [getattr(effect, "payload", None) for effect in effects]
+            starts.extend(p["params"] for p in payloads if isinstance(p, dict) and p.get("method") == "thread/start")
+            return original_send(handle, effects)
+
+        def turn(handle: Any, native: bool, **extra: Any) -> Any:
+            with patch.object(context, "read_native_system_flag", return_value=native):
+                self.assertTrue(context.prepare_codex_v2_turn(driver, handle, {**_context(), **extra}, 1.0))
+            slots[handle].state = driver._state
+            return driver._state
+
+        with patch.object(driver, "_lookup_handle_state", slots.__getitem__, create=True), patch.object(
+            context, "_bind_turn_slot", side_effect=bind,
+        ), patch.object(driver, "_send_effects", side_effect=record), ThreadPoolExecutor(1) as a, ThreadPoolExecutor(1) as b:
+            first = a.submit(turn, h1, True, codex_caller_system="Policy A").result()
+            self.assertEqual((first.thread_id, first.native_promoted), ("thread-1", True))
+            self.assertIn("Policy A", str(starts[-1]))
+            other = a.submit(turn, h2, False, codex_caller_system="Policy B").result()
+            self.assertIs(other.native_promoted, False)
+            slots[h2].state = replace(other, thread_id="thread-h2")
+            final = b.submit(
+                turn, h1, False, codex_caller_system="Policy A", developer_instructions="Custom override",
+            ).result()
+        self.assertNotIn(final.thread_id, (None, "thread-1", "thread-h2"))
+        self.assertIs(final.native_promoted, False)
+        self.assertEqual(slots[h2].state.thread_id, "thread-h2")
+        self.assertEqual(len(starts), 3)
+        self.assertEqual(starts[-1]["developerInstructions"], "Custom override")
+        self.assertNotIn("Policy A", str(starts[-1]))
+        self.assertFalse(any("native_promoted" in params for params in starts))
+
+    def test_pin_cleared_after_single_consume(self) -> None:
+        from importlib import import_module
+
+        from core import exec_profile_codex_context as context
+
+        read_pin = import_module(context._set_pinned_policy.__module__)._read_pinned_policy
+        driver, real_bind = _Driver(), context._bind_turn_slot
+        slots: list[Any] = []
+        ctx: dict[str, Any] = {**_context(), "codex_caller_system": "Policy"}
+
+        def bind(*args: Any, **kwargs: Any) -> Any:
+            slots.append(real_bind(*args, **kwargs))
+            return slots[-1]
+
+        with patch.object(context, "read_native_system_flag", return_value=True), patch.object(
+            context, "_bind_turn_slot", side_effect=bind,
+        ):
+            self.assertTrue(_prepare(driver, ctx))
+            slot = slots[-1]
+            self.assertIsNotNone(read_pin(slot, driver))
+            _input(driver, "User turn", ctx)
+            self.assertIsNone(read_pin(slot, driver))
 
 
 if __name__ == "__main__":

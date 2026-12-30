@@ -170,8 +170,8 @@ def _can_reuse_standard_thread(
         return not ctx.get("new_thread")
     override_inst = ctx.get("developer_instructions")
     override_without_directive = isinstance(override_inst, str) and bool(override_inst) and COMMENTARY_NO_STOP_DIRECTIVE not in override_inst
-    prompt_drifted = bool(suppressed and desired_suppress and not override_inst  # override отслеживает policy_fp
-                          and getattr(state, "developer_instructions_enforce", False) != (read_commentary_mode() == "enforce"))
+    prompt_drifted = bool(suppressed and desired_suppress and not override_without_directive  # его отслеживает policy_fp
+                          and getattr(state, "developer_instructions_enforce", False) != (not override_inst and read_commentary_mode() == "enforce"))
     if override_without_directive and native_enabled is None:
         native_enabled = read_native_system_flag(_suppression_env(effective_env_for_service_tier(_mapping(ctx.get("env")))))
     drifted = should_restart_for_policy_drift(
@@ -190,8 +190,6 @@ def _start_and_await_thread(
         return False
     driver._send_effects(handle, effects)
     ok = bool(driver._await_phase(handle, ProtocolPhase.THREAD_READY, timeout_s))
-    if ok and (tls := getattr(driver, "_tls", None)) is not None:
-        tls._thread_native_promoted = (driver._state.thread_id, bool(event.payload.get("native_system_enabled", False)))
     if zc and ok:
         rec = TurnProofRecorder(handshake_acked=slot.handshake_acked, clean_home_verified=verify_codex_clean_home(ctx))
         rec.record_thread(driver._state.thread_id or "", driver._state.epoch)
@@ -223,7 +221,7 @@ def prepare_codex_v2_turn(
                 native = read_native_system_flag(_suppression_env(effective_env_for_service_tier(_mapping(ctx.get("env")))))
                 event, desired_fp, caller_promoted = _thread_event_and_policy(ctx, zc, native)
             if _can_reuse_standard_thread(state, ctx, suppressed, desired_suppress, desired_fp, native_enabled=native,
-                                          thread_native_promoted=((tp := getattr(getattr(driver, "_tls", None), "_thread_native_promoted", None)) is not None and tp[0] == state.thread_id and tp[1] is True)):
+                                          thread_native_promoted=bool(getattr(state, "native_promoted", False))):
                 if pin_eligible:
                     _set_pinned_policy(slot, driver, caller_promoted, desired_fp)
                 return True

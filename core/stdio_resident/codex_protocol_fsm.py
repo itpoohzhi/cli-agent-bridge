@@ -75,7 +75,7 @@ class ProtocolState:
     track_commentary: bool = False
     developer_instructions_enforce: bool = False
     policy_fp: str = ""
-
+    native_promoted: bool = False
 TransitionResult: TypeAlias = tuple[ProtocolState, tuple[ProtocolEffect, ...]]
 _Handler: TypeAlias = Callable[[ProtocolState, JsonMap], TransitionResult]
 _CmdHandler: TypeAlias = Callable[[ProtocolState, ProtocolEvent], TransitionResult]
@@ -155,7 +155,7 @@ def _start_thread(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     policy_fp = csp.compute_codex_policy_fp(base_instructions=base_inst, developer_instructions=dev_inst, suppress_tools=st, zero_canon=zc, native_enabled=bool(p.get("native_system_enabled", False))) if allow_inst else ""
     if zc or st:
         params["sandbox"], params["approvalPolicy"] = "read-only", "never"
-    nxt = ProtocolState(phase=ProtocolPhase.THREAD_STARTING, epoch=s.epoch + 1, next_request_id=rid + 1, pending_request_id=rid, zero_canon=zc, suppress_tools=st, requested_model=model, requested_service_tier=service_tier, user_agent=s.user_agent, pending_utf8=s.pending_utf8, developer_instructions_enforce=dev_enforce, policy_fp=policy_fp)
+    nxt = ProtocolState(phase=ProtocolPhase.THREAD_STARTING, epoch=s.epoch + 1, next_request_id=rid + 1, pending_request_id=rid, zero_canon=zc, suppress_tools=st, requested_model=model, requested_service_tier=service_tier, user_agent=s.user_agent, pending_utf8=s.pending_utf8, developer_instructions_enforce=dev_enforce, policy_fp=policy_fp, native_promoted=bool(allow_inst and p.get("native_system_enabled", False)))
     return nxt, (_rpc("thread/start", params, rid),)
 
 
