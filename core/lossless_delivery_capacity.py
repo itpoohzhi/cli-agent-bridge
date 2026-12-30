@@ -62,6 +62,11 @@ class DeliveryCapacityDecision:
             if self.http_status is not None
             else OVERFLOW_HTTP_STATUS
         )
+        safe_src = (
+            self.limit_source
+            if self.limit_source in ("env", "file", "default")
+            else "default"
+        )
         return {
             "code": OVERFLOW_ERROR_CODE,
             "http_status": status,
@@ -73,7 +78,7 @@ class DeliveryCapacityDecision:
             "safe_frame_bytes": self.safe_frame_bytes,
             "hard_frame_clamp_bytes": self.hard_frame_clamp_bytes,
             "prompt_bytes": self.prompt_bytes,
-            "limit_source": self.limit_source,
+            "limit_source": safe_src,
         }
 
 

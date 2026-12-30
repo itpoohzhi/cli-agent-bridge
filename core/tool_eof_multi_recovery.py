@@ -62,10 +62,9 @@ def _has_path_chars(value: str) -> bool:
 def _valid_name(value: object, tool_names: AbstractSet[str] | None) -> bool:
     if not isinstance(value, str):
         return False
-    stripped = value.strip()
-    if not stripped or _has_path_chars(stripped):
+    if not value or value != value.strip() or _has_path_chars(value):
         return False
-    return tool_names is None or stripped in tool_names
+    return tool_names is None or value in tool_names
 
 
 def _valid_id(call: dict[str, object]) -> bool:
@@ -74,8 +73,7 @@ def _valid_id(call: dict[str, object]) -> bool:
     call_id = call["id"]
     if not isinstance(call_id, str):
         return False
-    stripped = call_id.strip()
-    return bool(stripped) and not _has_path_chars(stripped)
+    return bool(call_id) and call_id == call_id.strip() and not _has_path_chars(call_id)
 
 
 def _valid_call(value: object, tool_names: AbstractSet[str] | None) -> bool:
@@ -144,4 +142,4 @@ def recover_eof_multi_tool_blocks(
             return None
         block, pos = decoded
         blocks.append(block)
-    return tuple(blocks) if blocks else None
+    return tuple(blocks) if blocks and pos == len(raw) else None

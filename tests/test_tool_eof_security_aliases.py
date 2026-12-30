@@ -213,3 +213,18 @@ def test_stream_normalizer_chunk_boundary_invariance_rejects_pv01(
     with pytest.raises(LiveParserError):
         normalizer.finish()
     assert normalizer.tool_calls == []
+
+
+def test_max_blocks_overflow_rejects_trailing() -> None:
+    raw = (
+        '<tool_call>{"name":"bash","arguments":{"command":"ls"}}'
+        ' <tool_call>{"name":"bash","arguments":{"command":"pwd"}}'
+    )
+    assert recover_eof_multi_tool_blocks(raw, enabled=True, tool_names={"bash"}, max_blocks=1) is None
+
+
+def test_padded_name_and_id_rejected() -> None:
+    padded_name = '<tool_call>{"name":" bash ","arguments":{"command":"ls"}}'
+    padded_id = '<tool_call>{"name":"bash","id":" c1 ","arguments":{"command":"ls"}}'
+    assert recover_eof_multi_tool_blocks(padded_name, enabled=True, tool_names={"bash"}) is None
+    assert recover_eof_multi_tool_blocks(padded_id, enabled=True, tool_names={"bash"}) is None

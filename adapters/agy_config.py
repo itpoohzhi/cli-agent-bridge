@@ -280,26 +280,18 @@ def _resolve_lossless(
     )
 
 
-_StatSig = tuple[int, int] | None
+_StatSig = tuple[int, int, int] | None
 
 
 def _file_sig(path: Path | None) -> _StatSig:
-    """Возвращает `(st_mtime_ns, st_size)` файла или `None` при отсутствии/`OSError`."""
+    """Возвращает `(st_ino, st_mtime_ns, st_size)` файла или `None` при отсутствии/`OSError`."""
     if path is None:
         return None
     try:
         st = os.stat(path)
     except OSError:
         return None
-    return (st.st_mtime_ns, st.st_size)
-
-
-def _shadowed_keys_for(
-    env: Mapping[str, str], agy_data: Mapping[str, object] | None
-) -> tuple[str, ...]:
-    """Возвращает ключи файла, затенённые startup env (SSOT capacity)."""
-    _, shadowed = resolve_limit_source(env, agy_data)
-    return ("lossless_max_chunks",) if shadowed else ()
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 class AgyConfigResolver:
@@ -312,8 +304,7 @@ class AgyConfigResolver:
     _snapshot: AgyConfigSnapshot
     _defaults: AgyConfigSnapshot
     _lazy_reload_enabled: bool
-    _last_stat_sig: tuple[tuple[int, int] | None, tuple[int, int] | None]
-    _shadowed_keys: tuple[str, ...]
+    _last_stat_sig: tuple[_StatSig, _StatSig]
     _last_agy_data: dict[str, object] | None
 
     def __init__(self, release_root: Path, env: Mapping[str, str] | None = None) -> None:
@@ -327,15 +318,15 @@ class AgyConfigResolver:
         self._lazy_reload_enabled = (
             self._startup_env.get(FLAG_LAZY_RELOAD, "").strip().lower() in _TRUE_VALUES
         )
-        self._last_stat_sig = self._current_stat_sig()
-        self._shadowed_keys = ()
         self._last_agy_data = None
         resident_cfg = load_agy_resident_config(self._startup_env)
         self._defaults = defaults = AgyConfigSnapshot(
             revision=1, dynamic_config_path=self._dynamic_config_path,
             p12_flags_path=self._p12_flags_path, resident=resident_cfg,
         )
-        self._snapshot = self._init_snapshot(defaults, resident_cfg)
+        with self._lock:
+            self._last_stat_sig = self._current_stat_sig()
+            self._snapshot = self._init_snapshot(defaults, resident_cfg)
 
     def _init_snapshot(
         self, defaults: AgyConfigSnapshot, resident_cfg: AgyResidentConfig
@@ -345,7 +336,6 @@ class AgyConfigResolver:
             agy_data, p12_data = self._read_domain_files()
             snap = self._compose_snapshot(1, agy_data, p12_data, base=defaults, resident=resident_cfg)
             self._last_agy_data = agy_data
-            self._shadowed_keys = _shadowed_keys_for(self._startup_env, agy_data)
             return snap
         except ValueError:
             try:
@@ -387,10 +377,8 @@ class AgyConfigResolver:
         """O(1) потокобезопасное чтение текущего неизменяемого снимка."""
         if self._lazy_reload_enabled and self._current_stat_sig() != self._last_stat_sig:
             with self._stat_lock:
-                sig = self._current_stat_sig()
-                if sig != self._last_stat_sig:
+                if self._current_stat_sig() != self._last_stat_sig:
                     self.reload()
-                    self._last_stat_sig = sig
         return self._snapshot
 
     def reload(self) -> ReloadOutcome:
@@ -409,7 +397,6 @@ class AgyConfigResolver:
                 return ReloadOutcome(ok=False, revision=current.revision, kept_previous=True, error=str(exc))
             self._snapshot = next_snap
             self._last_agy_data = agy_data
-            self._shadowed_keys = _shadowed_keys_for(self._startup_env, agy_data)
             self._last_stat_sig = sig
             return ReloadOutcome(ok=True, revision=next_snap.revision)
 

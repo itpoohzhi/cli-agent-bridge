@@ -6857,7 +6857,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                 _PENALTY_TRACKER.record_start_success(model_id)
             return
         state = out.get("state")
-        decision = classify_turn_failure(out.get("error_kind"), state=state, error_text=out.get("error"), isolate_early_stop=is_early_stop_isolation_enabled())
+        decision = classify_turn_failure(out.get("error_kind"), state=state, http_status=out.get("http_status"), error_text=out.get("error"), isolate_early_stop=is_early_stop_isolation_enabled())
         neutral = state if state in _RESILIENCE_NEUTRAL_STATES else (decision.reason if not decision.penalize_model else None)
         if neutral:
             lease.record_discard(str(neutral))

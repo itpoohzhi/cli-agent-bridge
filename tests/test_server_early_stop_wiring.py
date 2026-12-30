@@ -82,12 +82,13 @@ def test_native_tool_early_stop_penalized_when_kill_switch_unset(
     assert tracker.start_successes == []
 
 
+@pytest.mark.parametrize("error_kind", ["", "native_tool_early_stop"])
 def test_native_tool_early_stop_isolated_when_flag_enabled(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error_kind: str
 ) -> None:
     """With BRIDGE_EARLY_STOP_ISOLATION_ENABLED=true, native_tool_early_stop discards with 0 penalties."""
     lease, tracker = _setup_wiring(monkeypatch, tmp_path, flag_value="true")
-    out = {"rc": 1, "error": "native_tool_early_stop", "error_kind": "infra_error"}
+    out = {"rc": 1, "error": "native_tool_early_stop", "error_kind": error_kind}
 
     server.Handler._record_turn_outcome(cast(Any, lease), out, {"code": 502}, _MODEL_ID)
 
@@ -128,4 +129,36 @@ def test_malformed_tool_call_still_neutral_when_flag_enabled(
     assert lease.failures == 0
     assert lease.successes == 0
     assert tracker.start_failures == []
+    assert tracker.start_successes == []
+
+
+def test_infra_error_kind_not_shadowed_by_early_stop_text_when_flag_enabled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Conflict error_kind='infra_error' + error='native_tool_early_stop' still penalizes (fail-closed)."""
+    lease, tracker = _setup_wiring(monkeypatch, tmp_path, flag_value="true")
+    out = {"rc": 1, "error": "native_tool_early_stop", "error_kind": "infra_error"}
+
+    server.Handler._record_turn_outcome(cast(Any, lease), out, {"code": 502}, _MODEL_ID)
+
+    assert lease.failures == 1
+    assert lease.discards == []
+    assert lease.successes == 0
+    assert tracker.start_failures == [(_MODEL_ID, "native_tool_early_stop")]
+    assert tracker.start_successes == []
+
+
+def test_http_429_not_shadowed_by_early_stop_text_when_flag_enabled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Conflict http_status=429 + error='native_tool_early_stop' still penalizes as quota failure."""
+    lease, tracker = _setup_wiring(monkeypatch, tmp_path, flag_value="true")
+    out = {"rc": 1, "http_status": 429, "error": "native_tool_early_stop", "error_kind": ""}
+
+    server.Handler._record_turn_outcome(cast(Any, lease), out, {"code": 429}, _MODEL_ID)
+
+    assert lease.failures == 1
+    assert lease.discards == []
+    assert lease.successes == 0
+    assert tracker.start_failures == [(_MODEL_ID, "native_tool_early_stop")]
     assert tracker.start_successes == []

@@ -194,7 +194,10 @@ def test_w03_w04_w06_w08_early_stop_latch_error_kind_and_isolation(
     driver = _FakeDriver([DecodedChunk("", "", [{"name": "bash"}], False, False, {}, None)], {1})
     stream = PoolTurnStream(TurnContext("gemini-4-helium", "low", "hi", emulate_tools=True), None, threading.Lock(), lambda: True)
     assert stream._consume_line(cast(Any, driver), '{"type":"tool_call"}\n') is False
-    turn_res = stream.finish()
+    turn_res_off = stream.finish()
+    assert turn_res_off.err == NATIVE_TOOL_EARLY_STOP_ERR and turn_res_off.error_kind == ""
+    monkeypatch.setenv("BRIDGE_EARLY_STOP_ISOLATION_ENABLED", "true")
+    turn_res = stream.fail(NATIVE_TOOL_EARLY_STOP_ERR)
     assert turn_res.err == NATIVE_TOOL_EARLY_STOP_ERR and turn_res.error_kind == NATIVE_TOOL_EARLY_STOP_ERR
     assert PoolTurnStream(TurnContext("gemini-4-helium", "low", "hi"), None, threading.Lock(), lambda: True).fail(NATIVE_TOOL_EARLY_STOP_ERR).error_kind == NATIVE_TOOL_EARLY_STOP_ERR
     latch = EpochEarlyStopLatch(max_attempts=2, clock=lambda: 100.0)

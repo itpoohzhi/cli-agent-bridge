@@ -29,6 +29,7 @@ FLAG_EARLY_STOP_ISOLATION: Final[str] = "BRIDGE_EARLY_STOP_ISOLATION_ENABLED"
 _EARLY_STOP_REASON: Final[str] = "native_tool_early_stop"
 _TRUTHY_FLAG_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _OK_STATES: Final[frozenset[str]] = frozenset({"ok", "completed"})
+_QUOTA_ERROR_KINDS: Final[frozenset[str]] = frozenset({"quota_exceeded", "rate_limit"})
 
 NEUTRAL_FORMAT_ERROR_KINDS: Final[frozenset[str]] = frozenset({
     "malformed_tool_call",
@@ -78,11 +79,6 @@ _KIND_TO_CLASS: Final[Mapping[str, TurnErrorClass]] = MappingProxyType({
     "rate_limit": TurnErrorClass.INFRA_QUOTA,
 })
 
-_HTTP_STATUS_TO_CLASS: Final[Mapping[int, TurnErrorClass]] = MappingProxyType({
-    413: TurnErrorClass.CLIENT_CAPACITY,
-    429: TurnErrorClass.INFRA_QUOTA,
-})
-
 
 def classify_neutral_format_error(error_kind: str | None) -> str | None:
     if isinstance(error_kind, str) and error_kind in NEUTRAL_FORMAT_ERROR_KINDS:
@@ -110,7 +106,7 @@ def _normalize_token(value: str | None) -> str:
 
 
 def _is_early_stop(norm_kind: str, norm_text: str) -> bool:
-    return norm_kind == _EARLY_STOP_REASON or norm_text == _EARLY_STOP_REASON
+    return norm_kind == _EARLY_STOP_REASON or (not norm_kind and norm_text == _EARLY_STOP_REASON)
 
 
 def _decision(error_class: TurnErrorClass, reason: str) -> TurnFailureDecision:
@@ -158,13 +154,28 @@ def classify_turn_failure(
     """Классифицировать исход хода в детерминированное решение политики отказов."""
     norm_kind = _normalize_token(error_kind)
     norm_text = _normalize_token(error_text)
-    if isolate_early_stop and _is_early_stop(norm_kind, norm_text):
-        return _decision(TurnErrorClass.MODEL_BEHAVIOR_EARLY_STOP, _EARLY_STOP_REASON)
+    norm_state = _normalize_token(state)
+    status = _valid_http_status(http_status)
+    if not isolate_early_stop:
+        if norm_kind in NEUTRAL_FORMAT_ERROR_KINDS:
+            return _decision(TurnErrorClass.FORMAT_DISCARD, norm_kind)
+        if _is_ok_turn(norm_state, norm_kind, norm_text, status):
+            return _decision(TurnErrorClass.OK, "ok")
+        return _decision(
+            TurnErrorClass.INFRA_PROCESS, _fallback_reason(norm_kind, norm_text, status)
+        )
+    if norm_kind in _QUOTA_ERROR_KINDS:
+        return _decision(TurnErrorClass.INFRA_QUOTA, norm_kind)
+    if status == 429:
+        return _decision(TurnErrorClass.INFRA_QUOTA, "http_429")
     if (by_kind := _KIND_TO_CLASS.get(norm_kind)) is not None:
         return _decision(by_kind, norm_kind)
-    status = _valid_http_status(http_status)
-    if status is not None and (by_status := _HTTP_STATUS_TO_CLASS.get(status)) is not None:
-        return _decision(by_status, f"http_{status}")
-    if _is_ok_turn(_normalize_token(state), norm_kind, norm_text, status):
+    if status == 413:
+        return _decision(TurnErrorClass.CLIENT_CAPACITY, "http_413")
+    if _is_early_stop(norm_kind, norm_text):
+        return _decision(TurnErrorClass.MODEL_BEHAVIOR_EARLY_STOP, _EARLY_STOP_REASON)
+    if _is_ok_turn(norm_state, norm_kind, norm_text, status):
         return _decision(TurnErrorClass.OK, "ok")
-    return _decision(TurnErrorClass.INFRA_PROCESS, _fallback_reason(norm_kind, norm_text, status))
+    return _decision(
+        TurnErrorClass.INFRA_PROCESS, _fallback_reason(norm_kind, norm_text, status)
+    )

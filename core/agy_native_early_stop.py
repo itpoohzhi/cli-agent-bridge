@@ -167,7 +167,7 @@ class EpochEarlyStopLatch:
             raise ValueError("max_attempts must be >= 1")
         if isinstance(retired_capacity, bool) or retired_capacity < 0:
             raise ValueError("retired_capacity must be >= 0")
-        if retired_ttl_s < 0.0 or math.isnan(retired_ttl_s):
+        if isinstance(retired_ttl_s, bool) or retired_ttl_s < 0.0 or math.isnan(retired_ttl_s):
             raise ValueError("retired_ttl_s must be >= 0")
         self._max_attempts = max_attempts
         self._retired_capacity = retired_capacity
