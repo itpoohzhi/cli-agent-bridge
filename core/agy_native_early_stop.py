@@ -1,0 +1,140 @@
+"""Fail-closed policy and predicates for AGY native-tool early stop."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Final, cast
+
+from core.agy_flag_config import (
+    AgyConfigOrigin,
+    resolve_agy_bool_flag,
+    select_agy_config_path,
+)
+
+AGY_NATIVE_TOOL_EARLY_STOP_FLAG: Final[str] = "AGY_NATIVE_TOOL_EARLY_STOP_ENABLED"
+NATIVE_TOOL_EARLY_STOP_ERR: Final[str] = "native_tool_early_stop"
+_MAX_CONFIG_BYTES: Final[int] = 1_048_576
+_READ_CHUNK_BYTES: Final[int] = 65_536
+
+
+def _read_config_snapshot(path: str | Path) -> dict[str, object]:
+    """Read a bounded regular JSON object file without following symlinks."""
+    no_follow: int = getattr(os, "O_NOFOLLOW", 0)
+    non_block: int = getattr(os, "O_NONBLOCK", 0)
+    if not no_follow or not non_block:
+        raise OSError("safe config open flags are unavailable")
+    close_on_exec: int = getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDONLY | no_follow | non_block | close_on_exec
+    fd = os.open(os.path.expanduser(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("config path is not a regular file")
+        if st.st_size > _MAX_CONFIG_BYTES:
+            raise ValueError("config file exceeds maximum byte limit")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, _READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_CONFIG_BYTES:
+                raise ValueError("config file exceeds maximum byte limit")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    parsed: object = json.loads(b"".join(chunks).decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("config root must be a JSON object")
+    raw_obj = cast(dict[object, object], parsed)
+    snapshot: dict[str, object] = {}
+    for key, value in raw_obj.items():
+        if not isinstance(key, str):
+            raise ValueError("config keys must be strings")
+        snapshot[key] = value
+    return snapshot
+
+
+def load_native_tool_early_stop_enabled(
+    default_path: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Resolve the native-tool early-stop flag fail-closed from env and config."""
+    try:
+        environ: Mapping[str, str] = os.environ if env is None else env
+        selected, source = select_agy_config_path(
+            environ,
+            default_path=default_path,
+            allow_legacy_hub=False,
+        )
+        origin = AgyConfigOrigin(selected_path=selected, path_source=source)
+        if selected is None:
+            return resolve_agy_bool_flag(
+                AGY_NATIVE_TOOL_EARLY_STOP_FLAG,
+                default=False,
+                env=environ,
+                snapshot=None,
+                origin=origin,
+            ).value
+        try:
+            snapshot = _read_config_snapshot(selected)
+        except FileNotFoundError:
+            return resolve_agy_bool_flag(
+                AGY_NATIVE_TOOL_EARLY_STOP_FLAG,
+                default=False,
+                env=environ,
+                snapshot=None,
+                origin=origin,
+            ).value
+        return resolve_agy_bool_flag(
+            AGY_NATIVE_TOOL_EARLY_STOP_FLAG,
+            default=False,
+            env=environ,
+            snapshot=snapshot,
+            origin=origin,
+        ).value
+    except Exception:
+        return False
+
+
+def should_early_stop_native_tool(
+    *,
+    emulate_tools: bool,
+    has_attachments: bool,
+    zero_canon: bool,
+    tool_calls: Sequence[object] | None,
+    enabled: bool,
+) -> bool:
+    """Return True iff native tool execution should stop early on this turn."""
+    return (
+        enabled is True
+        and emulate_tools is True
+        and not has_attachments
+        and not zero_canon
+        and bool(tool_calls)
+    )
+
+
+def ctx_has_attachments(ctx: object) -> bool:
+    """Return True if a turn context carries images, documents, or attachments."""
+    return bool(
+        getattr(ctx, "has_attachments", False)
+        or getattr(ctx, "images", None)
+        or getattr(ctx, "attachments", None)
+        or getattr(ctx, "documents", None)
+    )
+
+
+__all__ = (
+    "AGY_NATIVE_TOOL_EARLY_STOP_FLAG",
+    "NATIVE_TOOL_EARLY_STOP_ERR",
+    "ctx_has_attachments",
+    "load_native_tool_early_stop_enabled",
+    "should_early_stop_native_tool",
+)

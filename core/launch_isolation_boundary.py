@@ -13,7 +13,7 @@ from typing import Final, Literal
 from core.turn_outcome_contract import IsolationMode
 
 EMULATE_ISOLATION_SETTINGS_JSON: Final[str] = (
-    '{"allowNonWorkspaceAccess":false,"permissions":{"allow":[]},'
+    '{"allowNonWorkspaceAccess":false,"permissions":{"allow":[],"deny":["*"]},'
     '"toolPermission":"request-review","trustedWorkspaces":[]}'
 )
 

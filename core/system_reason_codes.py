@@ -142,6 +142,11 @@ _MISC_SYSTEM_CODES: Final[frozenset[str]] = frozenset(
         "turn_phase_span_start",
         "turn_phase_span_finish",
         "effective_json_repair_enabled",
+        "resident_admission_release_failed",
+        "resident_standby_release_failed",
+        "agy_slot_factory_release_claimed_failed",
+        "resident_live_parser_error",
+        "native_tool_early_stop",
     )
 )
 

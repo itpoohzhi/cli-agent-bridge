@@ -17,7 +17,7 @@ _FALSY_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
 EMULATE_SETTINGS_NO_ATTACHMENTS_JSON: Final[str] = json.dumps(
     {
         "allowNonWorkspaceAccess": False,
-        "permissions": {"allow": []},
+        "permissions": {"allow": [], "deny": ["*"]},
         "toolPermission": "request-review",
         "trustedWorkspaces": [],
     },
