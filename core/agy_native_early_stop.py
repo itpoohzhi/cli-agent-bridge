@@ -22,7 +22,10 @@ _READ_CHUNK_BYTES: Final[int] = 65_536
 
 
 def _read_config_snapshot(path: str | Path) -> dict[str, object]:
-    """Read a bounded regular JSON object file without following symlinks."""
+    """Read a bounded regular JSON object file.
+
+    O_NOFOLLOW protects the final config file component (parent directories must be trusted).
+    """
     no_follow: int = getattr(os, "O_NOFOLLOW", 0)
     non_block: int = getattr(os, "O_NONBLOCK", 0)
     if not no_follow or not non_block:
@@ -110,6 +113,7 @@ def should_early_stop_native_tool(
     zero_canon: bool,
     tool_calls: Sequence[object] | None,
     enabled: bool,
+    is_terminal: bool = False,
 ) -> bool:
     """Return True iff native tool execution should stop early on this turn."""
     return (
@@ -117,6 +121,7 @@ def should_early_stop_native_tool(
         and emulate_tools is True
         and not has_attachments
         and not zero_canon
+        and not is_terminal
         and bool(tool_calls)
     )
 
@@ -127,14 +132,25 @@ def ctx_has_attachments(ctx: object) -> bool:
         getattr(ctx, "has_attachments", False)
         or getattr(ctx, "images", None)
         or getattr(ctx, "attachments", None)
+        or getattr(ctx, "attachment_set", None)
         or getattr(ctx, "documents", None)
     )
+
+
+def ctx_is_zero_canon(ctx: object) -> bool:
+    """Return True when the turn context requests Zero-Canon isolation."""
+    if getattr(ctx, "zero_canon", False):
+        return True
+    from core.agy_clean_home import is_zero_canon_turn
+
+    return is_zero_canon_turn(ctx)
 
 
 __all__ = (
     "AGY_NATIVE_TOOL_EARLY_STOP_FLAG",
     "NATIVE_TOOL_EARLY_STOP_ERR",
     "ctx_has_attachments",
+    "ctx_is_zero_canon",
     "load_native_tool_early_stop_enabled",
     "should_early_stop_native_tool",
 )
