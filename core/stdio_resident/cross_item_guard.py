@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, Literal
@@ -10,6 +11,7 @@ from typing import Final, Literal
 from core.stdio_resident.gateway_policy import resolve_live_flag_state
 
 STRICT_CROSS_ITEM_GUARD_ENV: Final[str] = "BRIDGE_CODEX_STRICT_CROSS_ITEM_GUARD_ENABLED"
+_UNSAFE_SEED_CHARS: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_-]+")
 
 DropReason = Literal[
     "legacy_close_block",
@@ -40,6 +42,18 @@ def read_strict_cross_item_guard_flag(
     return enabled is True
 
 
+def sanitize_seed_token(turn_seed: str) -> str:
+    """Keep only [A-Za-z0-9_-], truncate to 8 chars, or return 'unknown'."""
+    cleaned = _UNSAFE_SEED_CHARS.sub("", turn_seed)[:8]
+    return cleaned or "unknown"
+
+
+def scan_tag_tail(tail: str, chunk: str, marker: str, seen: bool) -> tuple[bool, str]:
+    """Detect marker across chunk boundaries and retain a bounded overlap tail."""
+    combined = tail + chunk
+    return (seen or marker in combined), combined[-len(marker) :]
+
+
 def evaluate_cross_item_guard(
     *,
     strict_guard: bool,
@@ -48,8 +62,11 @@ def evaluate_cross_item_guard(
     saw_post_close_content: bool,
     saw_tc: bool,
     has_fallback_candidates: bool = False,
+    saw_invoke_only: bool = False,
 ) -> CrossItemGuardDecision:
     """Evaluate legacy or strict cross-item XML glue guard."""
+    if saw_invoke_only and not saw_tc:
+        return CrossItemGuardDecision(blocked=False, drop_reason=None)
     if not strict_guard:
         blocked = (saw_item_close or multiple_items_seen) and saw_tc
         return CrossItemGuardDecision(
@@ -82,6 +99,39 @@ def emit_xml_tag_dropped(
         strict_guard,
         multiple_items_seen,
         saw_post_close_content,
-        turn_seed,
+        sanitize_seed_token(turn_seed),
         candidate_count,
     )
+
+
+def log_cross_item_drop(
+    log: logging.Logger,
+    decision: CrossItemGuardDecision,
+    *,
+    emit: bool,
+    already_emitted: bool,
+    strict_guard: bool,
+    multiple_items_seen: bool,
+    saw_post_close_content: bool,
+    turn_seed: str,
+    candidate_count: int,
+) -> bool:
+    """Emit drop telemetry once when blocked with candidates; return emitted flag."""
+    if (
+        not emit
+        or already_emitted
+        or not decision.blocked
+        or decision.drop_reason is None
+        or candidate_count <= 0
+    ):
+        return already_emitted
+    emit_xml_tag_dropped(
+        log,
+        drop_reason=decision.drop_reason,
+        strict_guard=strict_guard,
+        multiple_items_seen=multiple_items_seen,
+        saw_post_close_content=saw_post_close_content,
+        turn_seed=turn_seed,
+        candidate_count=candidate_count,
+    )
+    return True
