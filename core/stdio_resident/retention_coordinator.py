@@ -153,7 +153,7 @@ class _Turn:
     def _cut(self, probe: _Probe | None) -> bool:
         gone = rc.LifecycleStop.DISCONNECTED
         try:
-            cut = probe() is True if probe is not None else False
+            cut = probe is not None and probe() is not False
         except Exception:
             self.quarantined = True
             cut = True
@@ -267,14 +267,15 @@ def evaluate_turn_retention(
     correlation_id: str = "",
 ) -> TurnOutcomeRecord:
     """Evaluate one turn; composite reset executors must re-probe between sub-steps."""
-    if config.mode == "off":
+    if config.mode == "off" and config.config_error is None:
         return TurnOutcomeRecord(None, None, None, 0, (), False, False, False)
+    if config.config_error is not None:
+        return _limits_unset(config, release_port, handle_id)
     veto = port.pre_turn_veto(ctx)
     if not isinstance(veto, rp.PreTurnVeto):
         raise TypeError("pre_turn_veto must return PreTurnVeto")
     facts = rp.build_turn_facts(ticket, signals)
-    base = config.to_policy(receipts)
-    if base is None:
+    if (base := config.to_policy(receipts)) is None:
         return _limits_unset(config, release_port, handle_id)
     allowed = port.allowed_capabilities(ctx, base.capabilities)
     policy = replace(base, capabilities=base.capabilities & allowed)

@@ -213,6 +213,8 @@ def route_reset_proof(
 ) -> RoutedProof:
     if reset_obs.driver_id.strip().lower() != ticket.driver_id.strip().lower():
         return _invalid("reset_driver_mismatch")
+    if not reset_obs.old_resource_id.strip() or reset_obs.old_resource_id != ticket.wire_session_id:
+        return _invalid("reset_session_mismatch")
     valid, reason = port.validate_reset_observation(reset_obs)
     if not valid or not reset_obs.ack_ok:
         return _invalid(reason or "reset_not_acknowledged")

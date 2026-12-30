@@ -62,6 +62,7 @@ def _cursor(
     before: str = f"v18:{SID}:11",
     after: str = f"v18:{SID}:12",
     event: str = "turn/completed",
+    history_head_matches: bool = True,
 ) -> RawCursorObservation:
     return build_muse_cursor_observation(
         session_id=session_id,
@@ -69,6 +70,7 @@ def _cursor(
         before_cursor=before,
         after_cursor=after,
         terminal_event=event,
+        history_head_matches=history_head_matches,
     )
 
 

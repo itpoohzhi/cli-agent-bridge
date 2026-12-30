@@ -125,7 +125,7 @@ class StubThirdDriver:
 
     def run_reset(self) -> ResetObservation:
         self.resets += 1
-        return ResetObservation(self.driver_id, "old", "new", True, True)
+        return ResetObservation(self.driver_id, SESSION, "new", True, True)
 
 
 def _conforms(candidate: object) -> bool:
@@ -413,7 +413,7 @@ def test_r1_post_reset_disconnect_and_refused_retire_and_stale_prev() -> None:
     )
     flips = iter([False, False, True])
     ledger = TurnLedger()
-    ticket = ledger.issue_ticket(epoch=1, driver_id="acme-stub", wire_session_id="s-1")
+    ticket = ledger.issue_ticket(epoch=1, driver_id="acme-stub", wire_session_id=SESSION)
     ctx = DriverTurnContext(driver_id="acme-stub", ephemeral=False, zero_canon=False, mcp_active=False)
     rec = evaluate_turn_retention(
         config=live,
@@ -469,3 +469,26 @@ def test_r1_post_reset_disconnect_and_refused_retire_and_stale_prev() -> None:
     assert muse.allowed_capabilities(
         DriverTurnContext("muse", False, False, False), frozenset({Capability.RESUMABLE_CURSOR})
     ) == frozenset()
+    assert muse.validate_cursor_observation(
+        RawCursorObservation("muse", "s1", "t1", "v1:s1:1", "v1:s1:2", True, False)
+    ) == (False, "history_head_mismatch")
+
+    # 4. B1: non-bool disconnect_probe fails closed to RETIRE; B2: reset old_resource_id mismatch rejected; config_error reported
+    bad_probe_rec = evaluate_turn_retention(
+        config=live, receipts=ALL_PROVEN, port=driver, ctx=ctx, ticket=ticket,
+        signals=_signals(""), ledger=ledger, handle_id="h-2",
+        reset_executor=driver.run_reset, disconnect_probe=lambda: None,  # type: ignore[arg-type,return-value]
+        release_port=driver,
+    )
+    assert bad_probe_rec.effective_disposition is Disposition.RETIRE
+    wrong_sess_rst = ResetObservation("acme-stub", "other-sess", "new", True, True)
+    blank_sess_rst = ResetObservation("acme-stub", "", "new", True, True)
+    assert route_reset_proof(stale_ticket, driver, wrong_sess_rst).proof.kind is ProofKind.NONE
+    assert route_reset_proof(stale_ticket, driver, blank_sess_rst).proof.kind is ProofKind.NONE
+    conflict_cfg = _load({"SHADOW": "true", "LIVE": "true"})
+    conflict_rec = evaluate_turn_retention(
+        config=conflict_cfg, receipts=ALL_PROVEN, port=driver, ctx=ctx, ticket=ticket,
+        signals=_signals("hi"), ledger=ledger, handle_id="h-3", release_port=driver,
+    )
+    assert conflict_rec.telemetry is not None
+    assert conflict_rec.telemetry["reason"] == "shadow_live_conflict"

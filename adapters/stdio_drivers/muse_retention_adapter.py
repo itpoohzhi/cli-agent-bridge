@@ -80,6 +80,8 @@ class MuseRetentionAdapter:
             return False, "empty_after_cursor"
         if obs.terminal_confirmed is not True:
             return False, "terminal_not_confirmed"
+        if obs.history_head_matches is not True:
+            return False, "history_head_mismatch"
         if obs.wire_session_id not in obs.after_cursor:
             return False, "cursor_session_mismatch"
         if obs.after_cursor == obs.before_cursor:
@@ -126,6 +128,7 @@ def build_muse_cursor_observation(
     before_cursor: str,
     after_cursor: str,
     terminal_event: str,
+    history_head_matches: bool = False,
 ) -> RawCursorObservation:
     """Build an observation; only ``turn/completed`` confirms the terminal."""
     return RawCursorObservation(
@@ -135,6 +138,7 @@ def build_muse_cursor_observation(
         before_cursor=before_cursor,
         after_cursor=after_cursor,
         terminal_confirmed=terminal_event == TERMINAL_EVENT,
+        history_head_matches=history_head_matches,
     )
 
 

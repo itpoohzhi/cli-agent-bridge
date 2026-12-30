@@ -76,7 +76,7 @@ _CURSOR = RawCursorObservation(
     terminal_confirmed=True,
 )
 _RESET = ResetObservation(
-    driver_id="stub", ack_ok=True, resource_distinct=True, old_resource_id="old", new_resource_id="new",
+    driver_id="stub", ack_ok=True, resource_distinct=True, old_resource_id="s", new_resource_id="new",
 )
 
 
@@ -220,7 +220,7 @@ class TestRouting(unittest.TestCase):
         self.assertIs(accepted.cursor_state, CursorState.MATCH)
         for obs in (
             replace(_RESET, new_resource_id=""), replace(_RESET, new_resource_id="  "),
-            replace(_RESET, new_resource_id="old"), replace(_RESET, ack_ok=False),
+            replace(_RESET, new_resource_id="s"), replace(_RESET, ack_ok=False),
             replace(_RESET, resource_distinct=False),
         ):
             rejected = route_reset_proof(_TICKET, _port(), obs)
