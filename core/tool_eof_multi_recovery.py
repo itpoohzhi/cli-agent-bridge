@@ -1,8 +1,10 @@
 """Fail-closed recovery of complete JSON tool calls at EOF."""
 
 import json
+import math
 import os
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
 from typing import Final, Never, cast
 
 FLAG_KEY: Final[str] = "BRIDGE_TOOL_EOF_MULTI_RECOVERY_ENABLED"
@@ -29,10 +31,18 @@ def _reject_const(token: str) -> Never:
     raise ValueError(f"invalid JSON constant: {token}")
 
 
+def _reject_non_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {raw}")
+    return value
+
+
 _DECODER: Final = json.JSONDecoder(
     strict=True,
     object_pairs_hook=_reject_dup,
     parse_constant=_reject_const,
+    parse_float=_reject_non_finite_float,
 )
 
 
@@ -42,7 +52,7 @@ def _skip_space(raw: str, pos: int) -> int:
     return pos
 
 
-def _valid_call(value: object, tool_names: Collection[str] | None) -> bool:
+def _valid_call(value: object, tool_names: AbstractSet[str] | None) -> bool:
     if not isinstance(value, dict):
         return False
     call = cast(dict[str, object], value)
@@ -60,16 +70,20 @@ def recover_eof_multi_tool_blocks(
     close_tag: str = "</tool_call>",
     *,
     enabled: bool = False,
-    tool_names: Collection[str] | None = None,
+    tool_names: AbstractSet[str] | None = None,
     max_blocks: int = 32,
 ) -> tuple[str, ...] | None:
-    """Return exact JSON slices only if the entire input is recoverable."""
+    """Return exact JSON slices only if the entire input is recoverable.
+
+    Intentionally conservative: any ``close_tag`` fails closed, even inside a JSON string.
+    """
     if not enabled or max_blocks < 1 or not open_tag:
         return None
-    if not raw.lstrip().startswith(open_tag) or close_tag in raw:
+    start = _skip_space(raw, 0)
+    if not raw.startswith(open_tag, start) or close_tag in raw:
         return None
     blocks: list[str] = []
-    pos = _skip_space(raw, 0)
+    pos = start
     while pos < len(raw):
         if len(blocks) >= max_blocks:
             return None

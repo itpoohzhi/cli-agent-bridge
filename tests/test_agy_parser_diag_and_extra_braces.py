@@ -13,6 +13,7 @@ from core.tool_eof_multi_recovery import (
     recover_eof_multi_tool_blocks,
 )
 from core.tool_post_call_policy import PostCallPolicy
+from core.tool_tail_contract import DEFAULT_MAX_EXTRA_BRACES
 
 _NAME = "search_files"
 _ARGS = {"path": "a.py"}
@@ -25,7 +26,6 @@ _SCHEMA: dict[str, Any] = {
 _TOOLS: list[dict[str, Any]] = [
     {"type": "function", "function": {"name": _NAME, "parameters": _SCHEMA}}
 ]
-# Tags are written without the brief's leading backslash, which is an invalid escape (W605).
 _OPEN = "<tool_call>"
 _ONE = '{"name":"search_files","arguments":{"path":"a.py"}}'
 _TWO = '{ "arguments": {"path":"b.py"}, "name": "search_files" }'
@@ -37,10 +37,18 @@ _PAIR = f"{_OPEN}{_ONE} {_OPEN}{_TWO}"
 _TRIPLE = f"{_PAIR} {_OPEN}{_THREE}"
 
 
-def _normalize(body: str, *, chunk_size: int | None = None) -> tuple[dict[str, Any], ...]:
+def _normalize(
+    body: str,
+    *,
+    chunk_size: int | None = None,
+    json_repair_enabled: bool = True,
+) -> tuple[dict[str, Any], ...]:
     normalizer = StreamNormalizer(strict_live=True, tool_schemas=build_tool_schemas(_TOOLS))
     normalizer.configure_post_call_policy(
-        PostCallPolicy(json_repair_enabled=True, envelope_reconstruct_enabled=True)
+        PostCallPolicy(
+            json_repair_enabled=json_repair_enabled,
+            envelope_reconstruct_enabled=True,
+        )
     )
     wire = f"<tool_call>{body}</tool_call>"
     width = chunk_size if chunk_size is not None else len(wire)
@@ -58,13 +66,31 @@ def test_h5_req_03fd76dbe950_extra_braces(extra: str, chunk_size: int | None) ->
     assert calls[0] == {"name": _NAME, "arguments": _ARGS}
 
 
+def test_extra_braces_limit_and_kill_switch() -> None:
+    at_limit = _normalize(_ONE + ("}" * DEFAULT_MAX_EXTRA_BRACES))
+    assert at_limit == ({"name": _NAME, "arguments": _ARGS},)
+    with pytest.raises(LiveParserError):
+        _normalize(_ONE + ("}" * (DEFAULT_MAX_EXTRA_BRACES + 1)))
+    assert _normalize(_ONE + "}", json_repair_enabled=False) == (
+        {"name": _NAME, "arguments": _ARGS},
+    )
+    with pytest.raises(LiveParserError):
+        _normalize('{"name":"unknown_tool","arguments":{"path":"a.py"}}}')
+
+
 @pytest.mark.parametrize(
     "body",
     [_DUP + "}", _NAN + "}", _ONE + "}</tool>", _ONE + "} hello", _BAD_ARGS + "}"],
 )
 def test_extra_braces_fail_closed(body: str) -> None:
+    normalizer = StreamNormalizer(strict_live=True, tool_schemas=build_tool_schemas(_TOOLS))
+    normalizer.configure_post_call_policy(
+        PostCallPolicy(json_repair_enabled=True, envelope_reconstruct_enabled=True)
+    )
     with pytest.raises(LiveParserError):
-        _normalize(body)
+        normalizer.feed(f"<tool_call>{body}</tool_call>")
+        normalizer.finish()
+    assert normalizer.tool_calls == []
 
 
 def test_reconstruction_contract() -> None:
@@ -94,8 +120,9 @@ def test_resident_telemetry() -> None:
     assert "core.tool_emulation" in RESIDENT_INFO_LOGGERS
 
 
-def test_eof_opt_in() -> None:
+def test_eof_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
     assert recover_eof_multi_tool_blocks(_TRIPLE) is None
+    monkeypatch.setenv(FLAG_KEY, "1")
     assert not is_eof_multi_recovery_enabled({})
     assert not is_eof_multi_recovery_enabled({FLAG_KEY: "invalid"})
     for value in ("true", "1", " YES ", "On"):
@@ -108,12 +135,30 @@ def test_eof_exact_slices() -> None:
     assert recover(f"{_OPEN}{_ONE} {_TWO}", enabled=True) == (_ONE, _TWO)
     literal = _ONE.replace("a.py", _OPEN)
     assert recover(_OPEN + literal + _TWO, enabled=True) == (literal, _TWO)
+    assert recover(_PAIR, enabled=True, tool_names={_NAME}) == (_ONE, _TWO)
+    assert recover(_PAIR, enabled=True, max_blocks=2) == (_ONE, _TWO)
+    assert recover(_PAIR, enabled=True, max_blocks=0) is None
     assert recover(_TRIPLE, enabled=True, max_blocks=2) is None
 
 
-@pytest.mark.parametrize("tail", ['<tool_call>{"arg', _DUP, _NAN, _BAD_ARGS,
-                                  _ONE.replace(_NAME, "unknown"), "</tool_call>",
-                                  "garbage", "{}", "[]", _OPEN, '{"name":"x"}'])
+@pytest.mark.parametrize(
+    "tail",
+    [
+        '<tool_call>{"arg',
+        _DUP,
+        _NAN,
+        _BAD_ARGS,
+        _ONE.replace(_NAME, "unknown"),
+        "</tool_call>",
+        "garbage",
+        "{}",
+        "[]",
+        _OPEN,
+        '{"name":"x"}',
+        '{"name":"search_files","arguments":{"path":1e400}}',
+        '{"name":"search_files","arguments":{"path":Infinity}}',
+    ],
+)
 def test_req_3cec75dfeafca6a9_never_drop_invalid_tail(tail: str) -> None:
     raw = f"{_PAIR} {tail}"
     assert recover_eof_multi_tool_blocks(raw, enabled=True, tool_names={_NAME}) is None
