@@ -88,7 +88,9 @@ class PairHealthOwner:
                     exp = self._quota_expires(pair)
                     if exp > now_s and exp > rec.quota_hold_until_s:
                         self._records[pair] = replace(rec, quota_hold_until_s=exp)
-
+    @property
+    def max_pairs(self) -> int:
+        return self._config.max_pairs
     def snapshot(self, pair: PairKey) -> PairHealthRecord | None:
         """Возвращает неизменяемую запись либо отсутствие пары."""
         with self._lock:
@@ -97,6 +99,9 @@ class PairHealthOwner:
         """Копирует состав хранилища в неизменяемый кортеж."""
         with self._lock:
             return tuple(self._records.values())
+    def snapshot_records_readonly(self) -> tuple[tuple[PairHealthRecord, ...], int]:
+        with self._lock:
+            return tuple(self._records.values()), self._config.max_pairs
     def pair_count(self) -> int:
         """Возвращает число записей под блокировкой."""
         with self._lock:
@@ -172,7 +177,7 @@ class PairHealthOwner:
             )
 
     def reconcile_expiries(self, now_s: float, epoch: int, pair: PairKey | None = None) -> tuple[Effect, ...]:
-        """Явно завершает истёкший карантин; активные аренды PROBING защищены."""
+        """Фиксирует истечение TTL, сохраняя QUARANTINED до пробы/успеха (RATCHET-SQ-PROBE-001)."""
         with self._lock:
             if not self._config.enabled or epoch != self._epoch:
                 return ()
