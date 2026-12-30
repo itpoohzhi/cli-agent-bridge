@@ -333,6 +333,7 @@ def _run_unmocked_overflow_case(
 ) -> tuple[str, dict[str, object], str]:
     import dataclasses
     import logging
+    import traceback
     from types import SimpleNamespace
     from typing import cast
 
@@ -401,7 +402,16 @@ def _run_unmocked_overflow_case(
     assert _SECRET_SENTINEL not in repr(payload)
     assert _SECRET_SENTINEL not in exc_text
     assert _SECRET_SENTINEL not in repr(exc)
-    assert _SECRET_SENTINEL not in repr(exc.__cause__)
+    cause = exc.__cause__
+    assert _SECRET_SENTINEL not in repr(cause)
+    assert _SECRET_SENTINEL not in str(cause)
+    if cause is not None:
+        assert _SECRET_SENTINEL not in repr(cause.args)
+        assert _SECRET_SENTINEL not in repr(getattr(cause, "__dict__", {}))
+    formatted_chain = "".join(
+        traceback.format_exception(type(exc), exc, exc.__traceback__)
+    )
+    assert _SECRET_SENTINEL not in formatted_chain
     assert _SECRET_SENTINEL not in repr(vars(exc))
     return exc_text, payload, log_msg
 

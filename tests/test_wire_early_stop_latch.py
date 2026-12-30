@@ -368,6 +368,26 @@ def test_acquire_slot_retires_and_respawns_when_latched_and_flag_on(
     assert frame.reason == "early_stop_latched"
     assert retired == [slot]
 
+    monkeypatch.setattr(pool, "_try_reuse_or_evict", lambda *a, **kw: (fresh_slot, (), 3))
+    monkeypatch.setattr(
+        agy_stream_driver,
+        "prepare_warm_turn",
+        lambda *a, **kw: SimpleNamespace(allowed=True, floor=None, reason="ok"),
+    )
+    monkeypatch.setattr(
+        agy_stream_driver,
+        "warm_frame",
+        lambda *a, **kw: PoolFrame("warm_ok", frame=b'{"warm":1}'),
+    )
+    slot_next, action_next, _frame_next, _floor_next, _plan_next = pool._acquire_slot(
+        fresh_slot.key,
+        turn,
+        pool._policy,
+    )
+    assert slot_next is fresh_slot
+    assert action_next == "hit_reuse"
+    assert retired == [slot]
+
 
 def test_acquire_slot_reuses_latched_slot_when_flag_off(
     tmp_path: Path,
@@ -559,10 +579,14 @@ def test_finish_teardown_does_not_touch_early_stop_latch(
     slot.retired = True
     slot.reap_released = False
     pool._reaping_count = 1
+    retired_key = slot_epoch_key(canonical, 2)
+    assert pool._early_stop_latch.record_early_stop(retired_key) is False
+    pool._early_stop_latch.retire_epoch(retired_key)
     key = slot_epoch_key(canonical, slot.epoch)
     assert pool._early_stop_latch.record_early_stop(key) is False
     assert pool._early_stop_latch.active_count() == 1
-    assert pool._early_stop_latch.retired_count() == 0
+    assert pool._early_stop_latch.retired_count() == 1
+    assert pool._early_stop_latch.is_latched(retired_key) is True
     assert pool._early_stop_latch.is_latched(key) is False
 
     def _fake_reap_slot(target: Any, *, ownership_ok: bool) -> Any:
@@ -575,7 +599,8 @@ def test_finish_teardown_does_not_touch_early_stop_latch(
     assert slot.reap_released is True
     assert pool._reaping_count == 0
     assert pool._early_stop_latch.active_count() == 1
-    assert pool._early_stop_latch.retired_count() == 0
+    assert pool._early_stop_latch.retired_count() == 1
+    assert pool._early_stop_latch.is_latched(retired_key) is True
     assert pool._early_stop_latch.is_latched(key) is False
 
 
