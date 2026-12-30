@@ -23,6 +23,7 @@ from adapters.stdio_drivers.agy_standby_adapter import (
     claim_agy_standby,
     is_agy_demand_standby_enabled,
 )
+from core.agy_native_early_stop import EpochEarlyStopLatch, NATIVE_TOOL_EARLY_STOP_ERR
 from core.agy_resident_home import PoolPolicy, compute_host_budget
 from core.agy_turn_policy import AgyTurnPolicy
 from core.backend_adapter import TurnContext, TurnResult
@@ -37,6 +38,7 @@ from core.malformed_tool_policy import (
 from core.sse_terminal_contract import EmissionState
 from core.stdio_resident.demand_standby_pool import ClaimedSlot
 from core.stdio_resident.standby_pool_fsm import ProfileKey
+from core.turn_error_outcome import is_early_stop_isolation_enabled
 from core.turn_phase_span import (
     TurnPhaseSpan,
     emit_span_finish,
@@ -238,3 +240,50 @@ def admit_with_policy(
         on_discard(slot)
         return None
     return slot
+
+
+def new_early_stop_latch() -> EpochEarlyStopLatch:
+    """Создаёт изолированный latch ранней остановки для экземпляра пула."""
+    return EpochEarlyStopLatch()
+
+
+def slot_epoch_key(slot_key: str, epoch: int) -> str:
+    """Формирует ключ эпохи слота для EpochEarlyStopLatch."""
+    return f"{slot_key}:{epoch}"
+
+
+def is_slot_early_stop_latched(
+    latch: EpochEarlyStopLatch,
+    slot_key: str,
+    epoch: int,
+    base_env: Mapping[str, str],
+) -> bool:
+    """Проверяет, заблокирована ли эпоха слота при включённом флаге изоляции."""
+    if not is_early_stop_isolation_enabled(base_env):
+        return False
+    return latch.is_latched(slot_epoch_key(slot_key, epoch))
+
+
+def record_slot_early_stop_on_retire(
+    latch: EpochEarlyStopLatch,
+    slot_key: str,
+    epoch: int,
+    result: TurnResult,
+    base_env: Mapping[str, str],
+    logger: logging.Logger,
+) -> bool:
+    """Фиксирует и выводит эпоху слота только при native_tool_early_stop."""
+    if not is_early_stop_isolation_enabled(base_env):
+        return False
+    if getattr(result, "error_kind", "") != NATIVE_TOOL_EARLY_STOP_ERR:
+        return False
+    key = slot_epoch_key(slot_key, epoch)
+    latched = latch.record_early_stop(key)
+    latch.retire_epoch(key)
+    logger.info(
+        "early_stop_latch_recorded epoch_key=%s latched=%s reason=%s",
+        key,
+        latched,
+        NATIVE_TOOL_EARLY_STOP_ERR,
+    )
+    return latched
