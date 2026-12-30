@@ -8,7 +8,7 @@ from enum import Enum
 from typing import TypeAlias, cast
 from core import exec_profile_codex_wire as codex_wire
 from core.context_overflow_wire import OVERFLOW_ERROR_CODE, is_context_overflow_text
-from core.stdio_resident import codex_commentary_policy as ccp, codex_reasoning_summary as crs, codex_service_tier as cst, rate_limit_env as rle, retry_strategy as rs, sampling_guard as sg
+from core.stdio_resident import codex_commentary_policy as ccp, codex_reasoning_summary as crs, codex_service_tier as cst, codex_system_policy as csp, rate_limit_env as rle, retry_strategy as rs, sampling_guard as sg
 
 JsonMap: TypeAlias = Mapping[str, object]
 
@@ -74,6 +74,7 @@ class ProtocolState:
     strict_epoch: bool = True
     track_commentary: bool = False
     developer_instructions_enforce: bool = False
+    policy_fp: str = ""
 
 TransitionResult: TypeAlias = tuple[ProtocolState, tuple[ProtocolEffect, ...]]
 _Handler: TypeAlias = Callable[[ProtocolState, JsonMap], TransitionResult]
@@ -147,15 +148,14 @@ def _start_thread(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     params: dict[str, object] = {"ephemeral": bool(p.get("ephemeral", True))}
     params.update({k: v for k, v in (("model", model), ("cwd", cwd), ("serviceTier", service_tier)) if v is not None})
     allow_inst = zc or (st and not codex_wire.is_server_exec_plan(p.get("exec_plan")))
-    if allow_inst and (base_inst := _str(p.get("base_instructions"))) is not None:
-        params["baseInstructions"] = base_inst
-    dev_inst = _str(p.get("developer_instructions")) if allow_inst else None
-    if dev_inst is not None:
-        params["developerInstructions"] = dev_inst
+    base_inst, dev_inst = (_str(p.get("base_instructions")), _str(p.get("developer_instructions"))) if allow_inst else (None, None)
+    params.update({k: v for k, v in (("baseInstructions", base_inst), ("developerInstructions", dev_inst)) if v is not None})
     dev_enforce = bool(allow_inst and dev_inst is not None and ccp.COMMENTARY_NO_STOP_DIRECTIVE in dev_inst)
+    policy_fp = csp.compute_codex_policy_fp(base_instructions=cast(str | None, params.get("baseInstructions")), developer_instructions=cast(str | None, params.get("developerInstructions")),
+                                            suppress_tools=st, zero_canon=zc, native_enabled=bool(p.get("native_system_enabled", False))) if allow_inst else ""
     if zc or st:
         params["sandbox"], params["approvalPolicy"] = "read-only", "never"
-    nxt = ProtocolState(phase=ProtocolPhase.THREAD_STARTING, epoch=s.epoch + 1, next_request_id=rid + 1, pending_request_id=rid, zero_canon=zc, suppress_tools=st, requested_model=model, requested_service_tier=service_tier, user_agent=s.user_agent, pending_utf8=s.pending_utf8, developer_instructions_enforce=dev_enforce)
+    nxt = ProtocolState(phase=ProtocolPhase.THREAD_STARTING, epoch=s.epoch + 1, next_request_id=rid + 1, pending_request_id=rid, zero_canon=zc, suppress_tools=st, requested_model=model, requested_service_tier=service_tier, user_agent=s.user_agent, pending_utf8=s.pending_utf8, developer_instructions_enforce=dev_enforce, policy_fp=policy_fp)
     return nxt, (_rpc("thread/start", params, rid),)
 
 
