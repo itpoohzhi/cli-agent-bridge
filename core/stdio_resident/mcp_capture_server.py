@@ -121,12 +121,12 @@ class _McpHandler(BaseHTTPRequestHandler):
             return None
         return cast(dict[str, object], parsed)
     def do_GET(self) -> None:  # noqa: N802
-        self._write(405, allow="POST")
+        self._write(405, allow="POST, DELETE")
     def do_DELETE(self) -> None:  # noqa: N802
         ok, status = self.owner.verify_auth(self.path, self.headers.get("Authorization"))
         self._write(204 if ok else status)
     def do_POST(self) -> None:  # noqa: N802
-        self.owner.begin_request()
+        sess = self.owner.begin_request()
         try:
             ok, status = self.owner.verify_auth(self.path, self.headers.get("Authorization"))
             if not ok:
@@ -135,7 +135,6 @@ class _McpHandler(BaseHTTPRequestHandler):
             payload = self._payload()
             if payload is None:
                 return
-            sess = self.owner.session
             if sess is None:
                 s, b = self.owner.handle_unbound_rpc(payload)
                 self._write(s) if b is None else self._json(s, b)
@@ -234,12 +233,13 @@ class McpLoopbackServer:
     @override
     def __repr__(self) -> str:
         return f"McpLoopbackServer(port={self._port}, server_name={self._auth_spec.server_name!r}, url=<redacted>)"
-    def begin_request(self) -> None:
-        """Increment inflight counter (handler entry)."""
+    def begin_request(self) -> McpToolCaptureSession | None:
+        """Increment inflight counter and return the session bound at admission."""
         with self._lock:
             self._inflight += 1
             if self._inflight == 1:
                 self._inflight_zero.clear()
+            return self._active_capture
     def end_request(self) -> None:
         """Decrement inflight counter (handler exit)."""
         with self._lock:

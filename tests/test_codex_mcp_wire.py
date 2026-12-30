@@ -181,7 +181,16 @@ def test_build_config_rejects_blank_or_wildcard_tool_names(name: str) -> None:
     assert wire.build_codex_mcp_server_config(_spec(allowed_tool_names=frozenset({"grep", name}))) is None
 
 
-@pytest.mark.parametrize("url", ["https://evil.example/mcp", "http://evil.example/mcp", "https://localhost/mcp"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://evil.example/mcp",
+        "http://evil.example/mcp",
+        "https://localhost/mcp",
+        "http://127.0.0.1:not-a-port/mcp",
+        "http://127.0.0.1:99999/mcp",
+    ],
+)
 def test_build_config_requires_loopback_http(url: str) -> None:
     assert wire.build_codex_mcp_server_config(_spec(mcp_url=url)) is None
 
@@ -281,6 +290,18 @@ def test_attach_logs_redacted_bearer(monkeypatch: pytest.MonkeyPatch, caplog: py
     assert TOKEN not in caplog.text
     assert "/<redacted>" in caplog.text and URL not in caplog.text
     assert params["config"] == {"mcp_servers": EXPECTED_SERVERS}
+
+
+def test_redact_malformed_url_and_userinfo() -> None:
+    cases = {
+        "http://user:pass@127.0.0.1:1/mcp/secret": "http://127.0.0.1:1/<redacted>",
+        "http://127.0.0.1:badport/mcp/secret": "<REDACTED>",
+        "http://[::1/mcp": "<REDACTED>",
+    }
+    for url, expected in cases.items():
+        redacted = wire.redact_mcp_config({"mcp_servers": {"bridge": {"url": url}}})
+        assert redacted == {"mcp_servers": {"bridge": {"url": expected}}}
+        assert not any(leak in str(redacted) for leak in ("user", "pass", "secret"))
 
 
 @pytest.mark.parametrize("header", ["Authorization", "authorization", "AUTHORIZATION"])

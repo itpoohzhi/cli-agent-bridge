@@ -49,6 +49,7 @@ def build_codex_mcp_server_config(spec: TurnMcpSessionSpec) -> dict[str, object]
         return None
     try:
         parsed = urlsplit(spec.mcp_url)
+        _ = parsed.port  # ValueError on malformed/out-of-range port
         if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
             return None
     except ValueError:
@@ -114,10 +115,14 @@ def _redact_server(server: object) -> object:
     out: dict[str, object] = dict(cast(Mapping[str, object], server))
     url = out.get("url")
     if isinstance(url, str):
-        from urllib.parse import urlsplit
-
-        p = urlsplit(url)
-        out["url"] = f"{p.scheme}://{p.netloc}/<redacted>" if p.scheme and p.netloc else _REDACTED
+        try:
+            p = urlsplit(url)
+            _ = p.port
+        except ValueError:
+            out["url"] = _REDACTED
+        else:
+            host = p.netloc.rsplit("@", 1)[-1]
+            out["url"] = f"{p.scheme}://{host}/<redacted>" if p.scheme and host else _REDACTED
     headers = out.get("http_headers")
     if isinstance(headers, Mapping):
         out["http_headers"] = {

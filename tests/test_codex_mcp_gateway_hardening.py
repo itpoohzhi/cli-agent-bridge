@@ -201,13 +201,54 @@ def test_old_handler_waits_on_its_own_release_event_after_swap() -> None:
         srv.close()
 
 
+def test_post_admitted_before_swap_never_dispatches_to_new_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from contextlib import closing
+    from http.client import HTTPConnection
+
+    from core.stdio_resident.mcp_capture_server import _McpHandler  # pyright: ignore[reportPrivateUsage]
+    sess1, sess2 = _session(), _session()
+    srv = McpLoopbackServer(sess1, cancel_wait_s=0.1)
+    real_payload = _McpHandler._payload  # pyright: ignore[reportPrivateUsage]
+    real_verify = McpLoopbackServer.verify_auth
+    paths: list[str] = []
+    swaps: list[bool] = []
+
+    def recording_verify(self: McpLoopbackServer, path: str, authorization: str | None) -> tuple[bool, int]:
+        paths.append(path)
+        return real_verify(self, path, authorization)
+
+    def swapping_payload(self: _McpHandler) -> dict[str, object] | None:
+        if not swaps:
+            swaps.append(True)
+            srv.swap_session(sess2)
+        return real_payload(self)
+
+    monkeypatch.setattr(McpLoopbackServer, "verify_auth", recording_verify)
+    monkeypatch.setattr(_McpHandler, "_payload", swapping_payload)
+    rpc = _tool_call()
+    try:
+        _ = srv.start()
+        assert _request(srv, "DELETE", token=srv.auth_spec.bearer_token)[0] == 204  # records the valid path
+        headers = {"Authorization": f"Bearer {srv.auth_spec.bearer_token}", "Content-Type": "application/json"}
+        with closing(HTTPConnection("127.0.0.1", srv._port, timeout=5)) as conn:  # pyright: ignore[reportPrivateUsage]
+            conn.request("POST", paths[0], body=json.dumps(rpc).encode(), headers=headers)
+            resp = conn.getresponse()
+            status, decoded = resp.status, json.loads(resp.read())
+        assert (swaps, status, decoded["error"]["code"]) == ([True], 200, -32000)
+        assert sess1.snapshot_captured_calls() == [] and sess2.snapshot_captured_calls() == []
+        assert not srv.captured_event.is_set()
+    finally:
+        srv.close()
+
+
 def test_http_get_405_and_delete_204_with_auth() -> None:
     srv = McpLoopbackServer(_session())
     try:
         _ = srv.start()
         token = srv.auth_spec.bearer_token
         status, allow, _body = _request(srv, "GET", token=token)
-        assert (status, allow) == (405, "POST")
+        assert (status, allow) == (405, "POST, DELETE")
         assert _request(srv, "DELETE", token="wrong")[0] == 401
         assert _request(srv, "DELETE")[0] == 401
         assert _request(srv, "DELETE", token=token, path="/mcp/wrong")[0] == 403
