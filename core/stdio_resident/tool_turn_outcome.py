@@ -13,6 +13,7 @@ from typing import cast
 from core.backend_routing_models import ToolCall, ToolFunction, TranscriptItem, TurnEvent, TurnResult
 from core.live_invoke_policy import live_invoke_normalization_enabled
 from core.resident_history import build_assistant_transcript_item
+from core.stdio_resident.cross_item_guard import emit_xml_tag_dropped, evaluate_cross_item_guard
 from core.stdio_resident.disconnect_guard import raise_client_disconnected
 from core.stdio_resident.sampling_guard import pin_turn_ledger_config, read_suppress_custom_tool_policy
 from core.stdio_resident.tool_pass import BridgeTurnConfig, ItemXmlFramer, ToolPassError, ToolPassLedger
@@ -103,7 +104,7 @@ class LiveToolStreamBridge:
         self._first_item_id: str = ""
         self._multiple_items_seen: bool = False
         self._shadow_failed: bool = False
-        self._saw_item_close = self._saw_invoke_tag = self._saw_tool_call_tag = False
+        self._saw_item_close = self._saw_invoke_tag = self._saw_tool_call_tag = self._saw_post_close_content = self._xml_drop_emitted = False
         self._invoke_tail: str = ""
         self._tc_tail: str = ""
         ledger_on = emulate_tools and cfg.mode in {"shadow", "active"}
@@ -150,7 +151,7 @@ class LiveToolStreamBridge:
             self._current_item_id = ""
         if self._framer is not None and item_id:
             self._saw_item_close = True
-            self._framer.close_item(item_id)
+            self._saw_post_close_content |= self._framer.close_item(item_id)
     def record_pass_boundary(self, *, suppressed: bool) -> None:
         if self._pass_ledger is not None:
             self._pass_ledger.mark_pass_boundary(suppressed=suppressed)
@@ -167,6 +168,7 @@ class LiveToolStreamBridge:
         if not chunk or kind not in {"content", "reasoning"}:
             return True
         if kind == "content":
+            self._saw_post_close_content |= self._saw_item_close
             combined = self._invoke_tail + chunk
             self._saw_invoke_tag = self._saw_invoke_tag or "<invoke" in combined
             self._invoke_tail = combined[-6:]
@@ -183,7 +185,7 @@ class LiveToolStreamBridge:
                     if self._turn_config.mode != "shadow":
                         raise
                     logger.warning("turn_ledger_shadow_error: %s", exc.code)
-                    self._shadow_failed, self._framer = True, None
+                    self._shadow_failed, self._framer, self._saw_post_close_content = True, None, True
         if self._normalizer is None:
             self._emit(kind, chunk)
         elif kind == "reasoning":
@@ -222,16 +224,20 @@ class LiveToolStreamBridge:
                 seen_ids.add(call_id)
                 final_calls.append(replace(item, index=out_idx, id=call_id))
         return final_calls
-
-    def _cross_item_tc_blocked(self) -> bool:
+    def _cross_item_tc_blocked(self, *, emit: bool = False) -> bool:
         saw_tc = self._saw_tool_call_tag or (self._framer is not None and self._framer.saw_open_tag)
-        return (self._saw_item_close or self._multiple_items_seen) and saw_tc
+        fallback_n = len(self._normalizer.tool_calls) if self._normalizer is not None else 0
+        decision = evaluate_cross_item_guard(strict_guard=self._turn_config.strict_cross_item_guard, saw_item_close=self._saw_item_close, multiple_items_seen=self._multiple_items_seen, saw_post_close_content=self._saw_post_close_content, saw_tc=saw_tc, has_fallback_candidates=fallback_n > 0)
+        if emit and decision.blocked and decision.drop_reason is not None and not self._xml_drop_emitted:
+            self._xml_drop_emitted = True
+            emit_xml_tag_dropped(logger, drop_reason=decision.drop_reason, strict_guard=self._turn_config.strict_cross_item_guard, multiple_items_seen=self._multiple_items_seen, saw_post_close_content=self._saw_post_close_content, turn_seed=self._turn_seed[:8], candidate_count=fallback_n)
+        return decision.blocked
     def _resolve_fallback_calls(self, *, is_active: bool) -> list[ToolCall]:
         if is_active and self._pass_ledger is not None:
             snap = self._pass_ledger.commit_snapshot(self._turn_seed)
             if snap.calls:
                 return self._normalize_raw_calls([c.to_openai_dict() for c in snap.calls])
-            if self._cross_item_tc_blocked():
+            if self._cross_item_tc_blocked(emit=True):
                 return []
         return self._normalize_raw_calls(cast(Sequence[Mapping[str, object]], self._normalizer.tool_calls)) if self._normalizer is not None else []
 
@@ -247,7 +253,7 @@ class LiveToolStreamBridge:
         active_calls: list[ToolCall]
         if shadow_snap.calls:
             active_calls = self._normalize_raw_calls([c.to_openai_dict() for c in shadow_snap.calls])
-        elif self._cross_item_tc_blocked():
+        elif self._cross_item_tc_blocked(emit=False):
             active_calls = []
         elif self._saw_invoke_tag:
             return False
