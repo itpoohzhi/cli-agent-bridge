@@ -262,7 +262,9 @@ class PoolTurnStream:
     def fail(self, reason: str, *, error_kind: str = "") -> TurnResult:
         from dataclasses import replace
         result = error_result(self._acc, reason)
-        return replace(result, error_kind=error_kind) if error_kind else result
+        from core.turn_error_outcome import is_early_stop_isolation_enabled
+        eff_kind = error_kind or (NATIVE_TOOL_EARLY_STOP_ERR if NATIVE_TOOL_EARLY_STOP_ERR in (reason, result.err) and is_early_stop_isolation_enabled() else "")
+        return replace(result, error_kind=eff_kind) if eff_kind else result
 
     def finish(self) -> TurnResult:
         if self._finished and self._final_result is not None:
