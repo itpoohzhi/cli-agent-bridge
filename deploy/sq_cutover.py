@@ -21,7 +21,7 @@ from core.sq_file_lock import file_lock
 from core.sq_policy import ConfigSnapshot, validate_policy_config
 from core.sq_seed import (
     DEFAULT_BUDGET_S, CutoverBudget, bundle_identity, merge_legacy_cooldowns,
-    read_cooldowns, restore_superseded, seed_from_v1, validate_seed_paths,
+    read_cooldowns, restore_superseded_pair, seed_from_v1, validate_seed_paths,
 )
 from deploy.generation_invariants import GenerationPairSide, validate_sq_generation_isolation
 from deploy.rollout_model import Generation
@@ -280,7 +280,7 @@ def reverse_cutover(old_active: Generation, failed_candidate: Generation, *, pub
         with file_lock(target.lock, file_lock_timeout_s=budget.remaining()):
             atomic_replace_bytes(target.marker, b'{"phase":"PREPARE"}', 0o600)
             if restore_pre_publish:
-                _ = restore_superseded(target.health), restore_superseded(target.cache)
+                _ = restore_superseded_pair(target.health, target.cache)
             if sync_post_publish_quotas and source.health.name.endswith(".v2.json"):
                 _ = seed_from_v1(target.cache, source.cache, source.health, now_s=now, donor_checkpoint_path=target.health, budget_s=budget.remaining(), fence_fn=fence_fn)
             elif sync_post_publish_quotas:

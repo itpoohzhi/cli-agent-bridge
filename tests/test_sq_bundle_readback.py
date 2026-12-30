@@ -29,49 +29,31 @@ def _receipt(frame: bytes) -> WriteReceipt:
     return WriteReceipt(_IDENTITY, len(frame), hashlib.sha256(frame).digest())
 
 
-@pytest.mark.parametrize(
-    ("expected", "actual", "kind"),
-    [
-        pytest.param(_FRAME, _FRAME, FrameMatchKind.MATCH, id="exact"),
-        pytest.param(b"", b"", FrameMatchKind.MATCH, id="empty"),
-        pytest.param(b"", b"x", FrameMatchKind.MISMATCH, id="empty-plus-one"),
-        pytest.param(_FRAME, b"", FrameMatchKind.INCOMPLETE, id="empty-file"),
-        pytest.param(_FRAME, _FRAME[:-1], FrameMatchKind.INCOMPLETE, id="truncated"),
-        pytest.param(_FRAME, _FRAME + b"\n", FrameMatchKind.MISMATCH, id="trailing"),
-        pytest.param(_FRAME, _FRAME + b"\x00", FrameMatchKind.MISMATCH, id="nul"),
-        pytest.param(_FRAME, b'{"seq":6}', FrameMatchKind.MISMATCH, id="bit-flip"),
-        pytest.param(
-            _FRAME, b'{"seq":8,"seq":7}', FrameMatchKind.MISMATCH, id="duplicate-key"
-        ),
-        pytest.param(
-            b'{"foo":8,"seq":7}', b'{"seq":8,"seq":7}',
-            FrameMatchKind.MISMATCH, id="same-size-duplicate-key"
-        ),
-        pytest.param(b"\xff\x00", b"\xff\x00", FrameMatchKind.MATCH, id="opaque"),
-    ],
-)
+@pytest.mark.parametrize(("expected", "actual", "kind"), [
+    pytest.param(_FRAME, _FRAME, FrameMatchKind.MATCH, id="exact"),
+    pytest.param(b"", b"", FrameMatchKind.MATCH, id="empty"),
+    pytest.param(b"", b"x", FrameMatchKind.MISMATCH, id="empty-plus-one"),
+    pytest.param(_FRAME, b"", FrameMatchKind.INCOMPLETE, id="empty-file"),
+    pytest.param(_FRAME, _FRAME[:-1], FrameMatchKind.INCOMPLETE, id="truncated"),
+    pytest.param(_FRAME, _FRAME + b"\n", FrameMatchKind.MISMATCH, id="trailing"),
+    pytest.param(_FRAME, _FRAME + b"\x00", FrameMatchKind.MISMATCH, id="nul"),
+    pytest.param(_FRAME, b'{"seq":6}', FrameMatchKind.MISMATCH, id="bit-flip"),
+    pytest.param(_FRAME, b'{"seq":8,"seq":7}', FrameMatchKind.MISMATCH, id="duplicate-key"),
+    pytest.param(b'{"foo":8,"seq":7}', b'{"seq":8,"seq":7}', FrameMatchKind.MISMATCH, id="same-size-duplicate-key"),
+    pytest.param(b"\xff\x00", b"\xff\x00", FrameMatchKind.MATCH, id="opaque"),
+])
 @pytest.mark.parametrize("chunk_bytes", [1, 4, 65536])
-def test_frame_comparison(
-    tmp_path: Path, expected: bytes, actual: bytes, kind: FrameMatchKind,
-    chunk_bytes: int,
-) -> None:
+def test_frame_comparison(tmp_path: Path, expected: bytes, actual: bytes, kind: FrameMatchKind, chunk_bytes: int) -> None:
     path = tmp_path / "bundle"
     path.write_bytes(actual)
-    result = match_frame(
-        path, _receipt(expected), max_bytes=len(expected), chunk_bytes=chunk_bytes
-    )
-    assert result.kind is kind
-    assert result.bytes_read == min(len(actual), len(expected) + 1)
+    result = match_frame(path, _receipt(expected), max_bytes=len(expected), chunk_bytes=chunk_bytes)
+    assert result.kind is kind and result.bytes_read == min(len(actual), len(expected) + 1)
     assert path.read_bytes() == actual
-
 
 @pytest.mark.parametrize("max_bytes,chunk_bytes", [(-1, 1), (0, 0), (1, -1)])
 def test_invalid_bounds(tmp_path: Path, max_bytes: int, chunk_bytes: int) -> None:
     with pytest.raises(ValueError):
-        match_frame(
-            tmp_path / "missing", _receipt(_FRAME),
-            max_bytes=max_bytes, chunk_bytes=chunk_bytes,
-        )
+        match_frame(tmp_path / "missing", _receipt(_FRAME), max_bytes=max_bytes, chunk_bytes=chunk_bytes)
 
 
 def test_missing(tmp_path: Path) -> None:
@@ -296,3 +278,16 @@ def test_detect_stale_probes_empty_and_threshold(monkeypatch: pytest.MonkeyPatch
     assert detect_stale_probes(env, now_s=now) == (StaleProbe("claude-sonnet-5-6@agy", "LIVE", 0.0, "missing_probe"),)
     with pytest.raises(ValueError, match="Invalid SQ threshold"):
         _ = detect_stale_probes(env, now_s=now, max_probe_age_s=0.0)
+
+@pytest.mark.usefixtures("sq_isolation")
+def test_seed_rejects_invalid_probe_age_before_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Невалидный BRIDGE_SQ_STALE_PROBE_MAX_AGE_S отклоняется до записи целевых файлов."""
+    now, donor, target = 1_800_000_000.0, _make_gen(tmp_path / "d", "blue"), _make_gen(tmp_path / "t", "green")
+    assert donor.quota_cache_path is not None and donor.sq_checkpoint_path is not None and target.quota_cache_path is not None and target.sq_checkpoint_path is not None
+    donor.quota_cache_path.parent.mkdir(parents=True, exist_ok=True)
+    donor.quota_cache_path.write_text("{}")
+    assert HealthBundleStore(donor.sq_checkpoint_path).save_atomic(BundleState("hub", "blue", 1, "b", 0, CheckpointEnvelope("b", 1, now, ()), {}, {}, 0)) is CommitStatus.COMMITTED
+    monkeypatch.setenv("BRIDGE_SQ_STALE_PROBE_MAX_AGE_S", "0")
+    with pytest.raises(ValueError, match="Invalid SQ threshold"):
+        _ = seed_from_v1(donor.quota_cache_path, target.quota_cache_path, target.sq_checkpoint_path, now_s=now, donor_checkpoint_path=donor.sq_checkpoint_path)
+    assert not target.quota_cache_path.exists() and not target.sq_checkpoint_path.exists() and not target.quota_cache_path.parent.exists()

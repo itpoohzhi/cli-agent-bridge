@@ -227,6 +227,16 @@ def test_reasoning_details_and_envelope_reasons() -> None:
     for body, expected in cases:
         assert sq_probe_http.probe_completion_reason(body) == expected
 
+def test_base_resp_status_code_null_and_absent() -> None:
+    null_code = json.dumps({'base_resp': {'status_code': None}, 'choices': [_OK_CHOICE]})
+    str_code = json.dumps({'base_resp': {'status_code': '0'}, 'choices': [_OK_CHOICE]})
+    no_code = json.dumps({'base_resp': {}, 'choices': [_OK_CHOICE]})
+    assert sq_probe_http.probe_completion_reason(null_code) == 'provider_error'
+    assert sq_probe_http.completed_probe_response(null_code) is False
+    assert sq_probe_http.probe_completion_reason(str_code) == 'provider_error'
+    assert sq_probe_http.probe_completion_reason(no_code) is None
+    assert sq_probe_http.completed_probe_response(no_code) is True
+
 def test_body_size_boundaries() -> None:
     assert MAX_PROBE_BODY_BYTES == 65536
     for size, expected in ((65535, None), (65536, None), (65537, 'oversize')):

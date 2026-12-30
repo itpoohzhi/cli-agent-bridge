@@ -63,9 +63,7 @@ class _ProbeSession:
         self.stop: Event = Event()
         self.end: float = time.monotonic() + timeout_s
         self.wire_socket: socket.socket | None = None
-        self.watcher: Thread = Thread(
-            target=self._watch, name="sq-probe-http-cancel", daemon=True
-        )
+        self.watcher: Thread = Thread(target=self._watch, name="sq-probe-http-cancel", daemon=True)
 
     def abort(self) -> None:
         sock = self.wire_socket or self.conn.sock
@@ -138,6 +136,9 @@ class _ProbeSession:
             raise TimeoutError("probe_deadline")
         if 200 <= result[0] < 300:
             reason = probe_completion_reason(result[2])
+            self.target.check_cancelled()
+            if self.cancel_event.is_set():
+                raise ProbeUnavailable("probe_binding_removed")
             if reason is not None:
                 raise ProbeResponseError("probe_incomplete_response", reason)
         return result

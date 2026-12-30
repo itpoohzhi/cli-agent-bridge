@@ -83,34 +83,47 @@ def classify_path_presence(path: Path, *, required: bool) -> PresenceStatus:
         return PresenceStatus.PRESENT if present else PresenceStatus.ABSENT_OPTIONAL
     raise ValueError(f"{PresenceStatus.ABSENT_REQUIRED.value}: {path}")
 def _archive_key(path: Path) -> tuple[int, int]:
-    suffix = path.name.rsplit(".superseded.", 1)[-1]
-    base, sep, seq = suffix.partition("_")
-    if base.isascii() and base.isdigit() and (not sep or (seq.isascii() and seq.isdigit())):
-        return int(base), int(seq) if sep else 0
-    return (-1, -1)
-def archive_superseded(path: Path, *, ts: float | None = None) -> Path | None:
+    base, sep, seq = path.name.rsplit(".superseded.", 1)[-1].partition("_")
+    return (int(base), int(seq) if sep else 0) if ".superseded." in path.name and base.isascii() and base.isdigit() and (not sep or (seq.isascii() and seq.isdigit())) else (-1, -1)
+def _archive_map(target_path: Path) -> dict[tuple[int, int], Path]:
+    return {k: p for p in sorted(target_path.parent.glob(f"{target_path.name}.superseded.*")) if _is_reg_single(p) and (k := _archive_key(p))[0] >= 0}
+def _next_archive_key(paths: tuple[Path, ...], ts: float | None) -> tuple[int, int]:
+    sec, keys = int(time.time() if ts is None else ts), [k for t in paths for p in t.parent.glob(f"{t.name}.superseded.*") if (k := _archive_key(p))[0] >= 0]
+    cur = max(keys, default=(-1, -1))
+    return (sec, 0) if (sec, 0) > cur else (cur[0], cur[1] + 1)
+def _archive_path(path: Path, key: tuple[int, int]) -> Path:
+    return path.with_name(f"{path.name}.superseded.{key[0]}" + ("" if key[1] == 0 else f"_{key[1]}"))
+def archive_superseded(path: Path, *, ts: float | None = None, key: tuple[int, int] | None = None) -> Path | None:
     """Атомарно архивировать старый файл кандидата в <name>.superseded.<s>[_<seq>]."""
     if not os.path.lexists(path):
         return None
     if not _is_reg_single(path):
         raise ValueError(f"Unsafe SQ archive source: {path}")
-    sec = int(time.time() if ts is None else ts)
-    archive = path.with_name(f"{path.name}.superseded.{sec}")
-    if os.path.lexists(archive):
-        seqs = [k[1] for p in path.parent.glob(f"{path.name}.superseded.{sec}_*") if (k := _archive_key(p))[0] == sec]
-        seq = max(seqs, default=0) + 1
-        while os.path.lexists(archive := path.with_name(f"{path.name}.superseded.{sec}_{seq}")):
-            seq += 1
+    chosen = _next_archive_key((path,), ts) if key is None else key
+    archive = _archive_path(path, chosen)
+    while os.path.lexists(archive):
+        if key is not None:
+            raise FileExistsError(f"SQ archive already exists: {archive}")
+        chosen = (chosen[0], chosen[1] + 1)
+        archive = _archive_path(path, chosen)
     atomic_replace_bytes(archive, path.read_bytes(), 0o600)
     return archive
 def restore_superseded(target_path: Path, archived_path: Path | None = None) -> Path | None:
     """Восстановить свежайший архив .superseded.<s>[_<seq>] для pre-publish отката."""
-    found = [p for p in target_path.parent.glob(f"{target_path.name}.superseded.*") if _is_reg_single(p) and _archive_key(p)[0] >= 0] if archived_path is None else []
-    cand = archived_path if archived_path is not None else max(found, key=_archive_key, default=None)
+    cand = archived_path if archived_path is not None else max(_archive_map(target_path).values(), key=_archive_key, default=None)
     if cand is None or not _is_reg_single(cand):
         return None
     atomic_replace_bytes(target_path, cand.read_bytes(), 0o600)
     return cand
+def restore_superseded_pair(health_path: Path, cooldowns_path: Path) -> tuple[Path, ...]:
+    """Согласованно восстановить архивы пары (health, cooldowns) с общим последним ключом."""
+    maps = [(p, _archive_map(p)) for p in (health_path, cooldowns_path)]
+    if (latest := max((k for _, m in maps for k in m), default=None)) is None:
+        return ()
+    cands = [(target, cand) for target, found in maps if (cand := found.get(latest)) is not None]
+    for target, cand in cands:
+        atomic_replace_bytes(target, cand.read_bytes(), 0o600)
+    return tuple(cand for _, cand in cands)
 def _max_deadline(record: object) -> float | None:
     if not isinstance(record, Mapping):
         return None
@@ -127,8 +140,7 @@ def detect_stale_probes(checkpoint: CheckpointEnvelope | None, *, now_s: float, 
     """Найти LIVE/QUARANTINED записи без свежей пробы без правки состояния."""
     if checkpoint is None:
         return ()
-    limit = _pos_env(_PROBE_AGE, max_probe_age_s, DEFAULT_STALE_PROBE_AGE_S)
-    out: list[StaleProbe] = []
+    limit, out = _pos_env(_PROBE_AGE, max_probe_age_s, DEFAULT_STALE_PROBE_AGE_S), list[StaleProbe]()
     for entry in checkpoint.records:
         rs: object = getattr(entry.state, "value", entry.state)
         rp: object = getattr(entry, "last_probe_at_s", 0.0)
@@ -182,12 +194,10 @@ def read_cooldowns(path: Path) -> Records:
 def merge_legacy_cooldowns(source_cache: Path, target_cache: Path, *, now_s: float) -> None:
     """Перенести действующие сроки квот из опубликованного кандидата в legacy-кэш."""
     records, _ = _CooldownStore(source_cache).load()
-    if updates := {k: v for k, v in records.items() if _max_deadline(v) is not None or record_expiry(v) > now_s}:
+    if updates := {k: v for k, v in records.items() if ((dl := _max_deadline(v)) is not None and dl > now_s) or record_expiry(v) > now_s}:
         _ = _CooldownStore(target_cache).save(updates)
 def _signature(path: Path) -> tuple[int, ...] | None:
-    if (i := _lstat(path)) is None:
-        return None
-    return i.st_dev, i.st_ino, i.st_size, i.st_mtime_ns, i.st_ctime_ns
+    return (i.st_dev, i.st_ino, i.st_size, i.st_mtime_ns, i.st_ctime_ns) if (i := _lstat(path)) is not None else None
 def _read_donor(cache: Path, checkpoint: Path, now: float, config: ConfigSnapshot, max_age_s: float) -> tuple[MirrorSnapshot, CheckpointEnvelope | None, int, int, PresenceStatus]:
     before = _signature(cache), _signature(checkpoint)
     if checkpoint.name.endswith(".v2.json"):
@@ -207,12 +217,7 @@ def _read_donor(cache: Path, checkpoint: Path, now: float, config: ConfigSnapsho
         raise ValueError(f"SQ donor snapshot too old: {now - ts:.1f}s > {max_age_s:.1f}s")
     return mirror, saved, max(high, saved.epoch if saved else 0), seq, cd_status
 def _checkpoint(mirror: MirrorSnapshot, epoch: int, now: float, boot: str) -> CheckpointEnvelope:
-    entries: list[CheckpointEntry] = []
-    for key, record in mirror.owned.items():
-        model, sep, transport = key.rpartition("@")
-        if sep and (dl := _max_deadline(record)) is not None:
-            stamp = record_stamp(record)
-            entries.append(CheckpointEntry(PairKey(model, transport), HealthState.QUARANTINED, 0, dl, 0.0, epoch, stamp[2] if stamp else 0, quarantine_started_at_s=now))
+    entries = [CheckpointEntry(PairKey(p[0], p[2]), HealthState.QUARANTINED, 0, dl, 0.0, epoch, s[2] if (s := record_stamp(r)) is not None else 0, quarantine_started_at_s=now) for k, r in mirror.owned.items() if (p := k.rpartition("@"))[1] and (dl := _max_deadline(r)) is not None and dl > now]
     return CheckpointEnvelope(boot, epoch, now, tuple(entries))
 def _owner(mirror: MirrorSnapshot, saved: CheckpointEnvelope | None, high: int) -> str:
     if saved is not None and saved.epoch == high:
@@ -239,6 +244,7 @@ class _Seed:
                 if (existing := store.load(self.now)) is None:
                     raise ValueError("Corrupt SQ target bundle")
                 if not _should_replace(expected, existing, self.donor_ts):
+                    _ = read_cooldowns(cooldowns) if cooldowns.exists() else None
                     return existing, True
             _ = store.save_atomic(expected, file_lock_timeout_s=self.budget.remaining())
             store.file_lock_timeout_s = min(store.file_lock_timeout_s, self.budget.remaining())
@@ -249,26 +255,23 @@ class _Seed:
             _ = self.budget.remaining()
             return restored, False
     def payload(self, path: Path) -> bytes:
-        if path.exists():
-            for key, record in read_cooldowns(path).items():
-                prev = self.quotas.get(key)
-                cur_dl, prev_dl = _max_deadline(record), _max_deadline(prev)
-                better = (cur_dl is not None and (prev_dl is None or cur_dl > prev_dl)) if (cur_dl is not None or prev_dl is not None) else record_expiry(record) > max(self.now, record_expiry(prev) if prev else 0)
-                if better:
-                    self.quotas[key] = record
+        items: Records = read_cooldowns(path) if path.exists() else {}
+        for key, rec in items.items():
+            prev, cur_dl = self.quotas.get(key), _max_deadline(rec)
+            prev_dl = _max_deadline(prev)
+            if ((cur_dl is not None and (prev_dl is None or cur_dl > prev_dl)) if (cur_dl is not None or prev_dl is not None) else record_expiry(rec) > max(self.now, record_expiry(prev) if prev else 0)):
+                self.quotas[key] = rec
         return json.dumps(self.quotas, sort_keys=True, allow_nan=False).encode()
 class _SeedStore(HealthBundleStore):
     def __init__(self, path: Path, cooldowns: Path, seed: _Seed) -> None:
         super().__init__(path, config=seed.config, file_lock_timeout_s=seed.budget.remaining())
         self.cooldowns, self.seed = cooldowns, seed
     def _replace(self, source: Path, destination: Path) -> None:
-        payload = self.seed.payload(self.cooldowns)
-        _ = self.seed.budget.remaining()
+        payload, _ = self.seed.payload(self.cooldowns), self.seed.budget.remaining()
         old_cd = self.cooldowns.read_bytes() if self.cooldowns.exists() else None
-        if self.seed.archive_existing:
-            for p, flag in ((destination, destination.exists()), (self.cooldowns, old_cd is not None and old_cd != payload)):
-                if flag and (saved := archive_superseded(p, ts=self.seed.now)) is not None:
-                    self.seed.archived.append(saved)
+        if self.seed.archive_existing and (targets := [p for p, flag in ((destination, destination.exists()), (self.cooldowns, old_cd is not None and old_cd != payload)) if flag]):
+            shared_key = _next_archive_key((destination, self.cooldowns), self.seed.now)
+            self.seed.archived.extend(s for p in targets if (s := archive_superseded(p, key=shared_key)) is not None)
         if old_cd != payload:
             atomic_replace_bytes(self.cooldowns, payload, 0o600)
         _ = self.seed.budget.remaining()
@@ -278,18 +281,17 @@ def seed_from_v1(donor_path: Path, target_cooldowns_path: Path, target_health_pa
     budget = CutoverBudget.start(budget_s)
     if not math.isfinite(now_s) or now_s < 0:
         raise ValueError("Invalid SQ snapshot time")
-    max_age = _pos_env(_DONOR_AGE, max_snapshot_age_s, DEFAULT_DONOR_MAX_AGE_S)
+    max_age, probe_age = _pos_env(_DONOR_AGE, max_snapshot_age_s, DEFAULT_DONOR_MAX_AGE_S), _pos_env(_PROBE_AGE, None, DEFAULT_STALE_PROBE_AGE_S)
     sidecar = donor_checkpoint_path or Path(f"{donor_path}.sq-checkpoint")
     validate_seed_paths((donor_path, sidecar), (target_cooldowns_path, target_health_path))
     if fence_fn is not None:
         fence_fn()
     config = SlidingQuarantineConfigAdapter().current() if config is None else config
     mirror, saved, high, seq, cd_status = _read_donor(donor_path, sidecar, now_s, config, max_age)
-    boot = _owner(mirror, saved, high)
-    dp, dc = bundle_identity(target_health_path)
+    boot, (dp, dc) = _owner(mirror, saved, high), bundle_identity(target_health_path)
     state = BundleState(dp if profile is None else profile, dc if colour is None else colour, high, boot, seq, saved or _checkpoint(mirror, high, now_s, boot), mirror.owned, mirror.tombstones, mirror.fence_epoch or 0)
     quotas = {k: v for k, v in mirror.unowned.items() if _max_deadline(v) is not None or record_expiry(v) > now_s}
     seed = _Seed(state, quotas, now_s, budget, config, _checkpoint_ts(saved), archive_existing)
     result, kept = seed.publish(target_cooldowns_path, target_health_path)
     count = len(read_cooldowns(target_cooldowns_path)) if kept and target_cooldowns_path.exists() else (0 if kept else len(quotas))
-    return SeedReceipt(donor_path, target_cooldowns_path, target_health_path, result.epoch, result.boot_id, result.seal, count, len(result.mirror_entries), len(result.mirror_tombstones), kept, cd_status, tuple(seed.archived), detect_stale_probes(result.checkpoint, now_s=now_s))
+    return SeedReceipt(donor_path, target_cooldowns_path, target_health_path, result.epoch, result.boot_id, result.seal, count, len(result.mirror_entries), len(result.mirror_tombstones), kept, cd_status, tuple(seed.archived), detect_stale_probes(result.checkpoint, now_s=now_s, max_probe_age_s=probe_age))

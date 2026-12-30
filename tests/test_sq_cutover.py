@@ -21,7 +21,7 @@ from core.quarantine_cache_sync import mirror_quarantine
 from core.sq_bundle_store import BundleCommitError, BundleState, CommitStatus, HealthBundleStore
 from core.sq_checkpoint import CheckpointEntry, CheckpointEnvelope, HealthCheckpointStore
 from core.sq_mirror_fsm import FENCE_KEY, TOMBSTONES_KEY, Records, stamp_record
-from core.sq_seed import PresenceStatus, read_cooldowns, seed_from_v1
+from core.sq_seed import PresenceStatus, _archive_key, archive_superseded, read_cooldowns, restore_superseded, seed_from_v1  # pyright: ignore[reportPrivateUsage]
 from core.sq_types import HealthState, PairKey
 from deploy.generation_invariants import GenerationPairSide, PairInvariantError, validate_sq_generation_isolation
 from deploy.phase1_preparation import prepare_phase1
@@ -38,17 +38,14 @@ PAIR = PairKey("banned", "route")
 QUOTAS: Records = {"limited@route": {"expires_at": NOW + 7200, "reason": "quota"}}
 BANS: Records = {"banned@route": {**stamp_record(("donor", EPOCH, 2)), "expires_at": BAN_UNTIL, "reason": "sliding_quarantine"}}
 CLEARS: Records = {"cleared@route": stamp_record(("donor", EPOCH, 3))}
-
 def make_generation(root: Path, colour: str, *, legacy: bool = False) -> Generation:
     state, adm = root / "hub" / colour, root / "hub" / colour / "admission"
     names = ("sq-quota.json", "sq-checkpoint.json") if legacy else ("cooldowns.v2.json", "health.v2.json")
     return Generation(colour, 19882 if colour == "blue" else 19883, state, root / f"{colour}.plist", root / f"{colour}-release", state / "workspace", 300, quota_cache_path=adm / names[0], sq_checkpoint_path=adm / names[1])
-
 def generation_paths(item: Generation) -> tuple[Path, Path]:
     cache, health = item.quota_cache_path, item.sq_checkpoint_path
     assert cache is not None and health is not None
     return cache, health
-
 def _write_v2(item: Generation, epoch: int, boot: str, entries: tuple[CheckpointEntry, ...], mirror_entries: Records, tombstones: Records, quotas: Records | None, fence_epoch: int, *, ts: float = NOW) -> tuple[Path, Path]:
     cache, health = generation_paths(item)
     cache.parent.mkdir(parents=True, exist_ok=True)
@@ -57,7 +54,6 @@ def _write_v2(item: Generation, epoch: int, boot: str, entries: tuple[Checkpoint
     state = BundleState("hub", item.label, epoch, boot, 0, CheckpointEnvelope(boot, epoch, ts, entries), mirror_entries, tombstones, fence_epoch)
     assert HealthBundleStore(health).save_atomic(state) is CommitStatus.COMMITTED
     return cache, health
-
 def make_donor(root: Path, legacy: bool) -> Generation:
     donor, entry = make_generation(root, "blue", legacy=legacy), CheckpointEntry(PAIR, HealthState.QUARANTINED, 1, BAN_UNTIL, 0.0, EPOCH, 2, quarantine_started_at_s=NOW)
     cache, health = generation_paths(donor)
@@ -68,25 +64,20 @@ def make_donor(root: Path, legacy: bool) -> Generation:
     else:
         _ = _write_v2(donor, EPOCH, "donor", (entry,), BANS, CLEARS, QUOTAS, EPOCH - 1)
     return donor
-
 def snapshot_files(directory: Path) -> dict[Path, tuple[int, int, int, bytes]]:
     return {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.stat().st_ctime_ns, p.read_bytes()) for p in directory.rglob("*") if p.is_file()}
-
 def _load_bundle(item: Generation) -> BundleState:
     state = HealthBundleStore(generation_paths(item)[1]).load(NOW)
     assert state is not None
     return state
-
 def _run_cut(donor: Generation, candidate: Generation) -> tuple[PreparedCutover, BundleState]:
     published: list[Generation] = []
     prepared = prepare_cutover(donor, candidate, now_s=NOW)
     assert commit_cutover(prepared, lambda: _load_bundle(candidate), published.append, now_s=NOW) is CutoverPhase.CUT
     assert published == [candidate]
     return prepared, _load_bundle(candidate)
-
 def _assert_timing(started: float, scenario: str) -> None:
     assert (elapsed := time.monotonic() - started) < TIMING_LIMIT_S, f"{scenario}: {elapsed:.3f}s >= {TIMING_LIMIT_S:.1f}s"
-
 def read_back_candidate(item: Generation) -> BundleState:
     state = _load_bundle(item)
     assert (state.epoch, state.boot_id, state.fence_epoch) == (EPOCH, "donor", EPOCH - 1)
@@ -94,7 +85,6 @@ def read_back_candidate(item: Generation) -> BundleState:
     entry, = state.checkpoint.records
     assert (entry.pair, entry.state, entry.quarantine_until_s) == (PAIR, HealthState.QUARANTINED, BAN_UNTIL)
     return state
-
 def _fault_preparation(monkeypatch: pytest.MonkeyPatch, donor: Generation, candidate: Generation, status: CommitStatus) -> None:
     _, health = generation_paths(candidate)
     before_replace = status is CommitStatus.ABORTED_BEFORE_REPLACE
@@ -153,7 +143,6 @@ def _plist_side(profile: BridgeProfileName, path: Path, root: Path) -> Generatio
     workspace = env["BRIDGE_WORKSPACE" if profile == "hub" else "AGY_BRIDGE_WORKSPACE"]
     state = env.get("BRIDGE_STATE_DIR", workspace)
     return GenerationPairSide(str(plist["Label"]), profile, working, working, workspace, state, (state, workspace), merge_bridge_env(profile=profile, generation_env=env, common_env=None))
-
 @pytest.mark.parametrize("profile", ["hub", "agy"])
 def test_real_generation_plist_renders(tmp_path: Path, profile: BridgeProfileName) -> None:
     plutil = shutil.which("plutil")
@@ -173,7 +162,6 @@ def test_real_generation_plist_renders(tmp_path: Path, profile: BridgeProfileNam
         env = {**green.effective.env_dict(), key: blue.effective.env_dict()[key]}
         with pytest.raises(PairInvariantError, match=code):
             validate_sq_generation_isolation(blue, replace(green, effective=merge_bridge_env(profile=profile, generation_env=env, common_env=None)), require_paths=True)
-
 def test_cleanup_and_legacy_mirror_preserve_v2_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     donor = make_donor(tmp_path, False)
     cache, health = generation_paths(donor)
@@ -197,7 +185,6 @@ def test_cleanup_and_legacy_mirror_preserve_v2_files(tmp_path: Path, monkeypatch
         validate_quarantine_v2_binding({CACHE: str(cache), HEALTH: str(health), "BRIDGE_QUARANTINE_V2_ENABLED": "true"})
     mirror_quarantine("limited|route", {"state": "QUARANTINE", "quarantine_until": NOW + 60}, NOW, "shadow")
     assert snapshot_files(donor.state) == before and read_cooldowns(cache) == QUOTAS
-
 @pytest.mark.parametrize("donor_state,cand_state,until", [pytest.param(HealthState.LIVE, HealthState.QUARANTINED, 0.0, id="live-over-quarantined"), pytest.param(HealthState.QUARANTINED, HealthState.LIVE, BAN_UNTIL, id="quarantined-over-live")])
 def test_cutover_state_precedence(tmp_path: Path, donor_state: HealthState, cand_state: HealthState, until: float) -> None:
     """Свежий статус донора (включая инцидент 04:44:32Z и обратный случай) вытесняет старый статус кандидата."""
@@ -214,15 +201,10 @@ def test_cutover_state_precedence(tmp_path: Path, donor_state: HealthState, cand
     entry, = state.checkpoint.records
     assert (state.epoch, entry.state, entry.quarantine_until_s) == (EPOCH, donor_state, until)
     assert state.mirror_entries == (BANS if dq else {}) and state.mirror_tombstones == CLEARS
-
 def test_cutover_preserves_active_and_expired_deadlines(tmp_path: Path) -> None:
     """Действующие и истёкшие абсолютные сроки SQ сохраняются без автосброса."""
     donor, candidate = make_generation(tmp_path, "blue"), make_generation(tmp_path, "green")
-    deadlines: Records = {
-        "active_q@route": {"expires_at": NOW + 600, "quarantine_until_s": NOW + 600, "reason": "sq"}, "expired_q@route": {"expires_at": NOW - 600, "quarantine_until_s": NOW - 600, "reason": "sq"},
-        "active_p@route": {"expires_at": NOW + 300, "penalized_until": NOW + 300, "reason": "penalty"}, "expired_p@route": {"expires_at": NOW - 300, "penalized_until": NOW - 300, "reason": "penalty"},
-        "active_e@route": {"expires_at": NOW + 900, "reason": "quota"}, "expired_e@route": {"expires_at": NOW - 900, "reason": "quota"},
-    }
+    deadlines: Records = {"active_q@route": {"expires_at": NOW + 600, "quarantine_until_s": NOW + 600, "reason": "sq"}, "expired_q@route": {"expires_at": NOW - 600, "quarantine_until_s": NOW - 600, "reason": "sq"}, "active_p@route": {"expires_at": NOW + 300, "penalized_until": NOW + 300, "reason": "penalty"}, "expired_p@route": {"expires_at": NOW - 300, "penalized_until": NOW - 300, "reason": "penalty"}, "active_e@route": {"expires_at": NOW + 900, "reason": "quota"}, "expired_e@route": {"expires_at": NOW - 900, "reason": "quota"}}
     active = CheckpointEntry(PairKey("active", "route"), HealthState.QUARANTINED, 1, NOW + 1200, NOW, EPOCH, 1, quarantine_started_at_s=NOW - 30)
     expired = CheckpointEntry(PairKey("expired", "route"), HealthState.QUARANTINED, 1, NOW - 60, NOW, EPOCH, 2, quarantine_started_at_s=NOW - 120)
     _ = _write_v2(donor, EPOCH, "donor-dl", (active, expired), BANS, {}, deadlines, EPOCH - 1)
@@ -231,7 +213,6 @@ def test_cutover_preserves_active_and_expired_deadlines(tmp_path: Path) -> None:
     _assert_timing(started, "preserve_deadlines")
     assert read_cooldowns(generation_paths(candidate)[0]) == deadlines
     assert [(e.pair.model_id, e.state, e.quarantine_until_s) for e in state.checkpoint.records] == [("active", HealthState.QUARANTINED, NOW + 1200), ("expired", HealthState.QUARANTINED, NOW - 60)]
-
 def test_cutover_absent_optional_and_corrupt_donor(tmp_path: Path) -> None:
     """Отсутствие optional квот допустимо; повреждённый JSON и ABSENT_REQUIRED дают fail-closed."""
     d_opt, c_opt = make_generation(tmp_path / "opt", "blue"), make_generation(tmp_path / "opt", "green")
@@ -256,7 +237,6 @@ def test_cutover_absent_optional_and_corrupt_donor(tmp_path: Path) -> None:
         _assert_timing(t0, kind)
         assert not generation_paths(cand)[1].exists() and snapshot_files(donor.state) == before
         assert kind != "missing-health" or "ABSENT_REQUIRED" in str(raised.value.__cause__)
-
 def test_cutover_superseded_archive_and_rollbacks(tmp_path: Path) -> None:
     """Архивация .superseded.<ts>, pre-publish восстановление и post-write откат от нового LIVE."""
     donor, cand = make_donor(tmp_path, False), make_generation(tmp_path, "green")
@@ -286,3 +266,29 @@ def test_cutover_superseded_archive_and_rollbacks(tmp_path: Path) -> None:
     assert reverse_cutover(donor, cand, sync_post_publish_quotas=True, now_s=NOW) == donor
     _assert_timing(t1, "post_write_rollback_newer_donor_kept")
     assert d_health.read_bytes() == saved_h and d_cache.read_bytes() == saved_c
+def test_archive_backward_clock_skew(tmp_path: Path) -> None:
+    """При обратном скачке часов новый архив получает строго больший ключ и выбирается при откате."""
+    target = tmp_path / "health.v2.json"
+    target.write_bytes(b"v1")
+    first = archive_superseded(target, ts=NOW + 1)
+    target.write_bytes(b"v2")
+    second = archive_superseded(target, ts=NOW)
+    assert first is not None and second is not None and _archive_key(second) > _archive_key(first)
+    target.write_bytes(b"v3")
+    assert restore_superseded(target) == second and target.read_bytes() == b"v2"
+def test_paired_rollback_keeps_unarchived_cooldowns(tmp_path: Path) -> None:
+    """Откат операции B (архив только health) не возвращает cooldowns к архиву операции A."""
+    donor_a, cand = make_donor(tmp_path, False), make_generation(tmp_path, "green")
+    old_q = CheckpointEntry(PAIR, HealthState.QUARANTINED, 1, NOW + 60, 0.0, EPOCH - 1, 1, quarantine_started_at_s=NOW - 660)
+    c_cache, c_health = _write_v2(cand, EPOCH - 1, "cand-a", (old_q,), {}, {}, {"old@route": {"expires_at": NOW + 300, "reason": "old"}}, EPOCH - 2, ts=NOW - 600)
+    _ = prepare_cutover(donor_a, cand, now_s=NOW)
+    c_b: Records = {"fresh@route": {"expires_at": NOW + 9000, "reason": "fresh"}}
+    c_b_bytes, donor_b = json.dumps(c_b, sort_keys=True, allow_nan=False).encode(), make_generation(tmp_path / "b", "blue")
+    _ = _write_v2(donor_b, EPOCH + 2, "donor-b", (CheckpointEntry(PAIR, HealthState.LIVE, 0, 0.0, NOW + 10, EPOCH + 2, 2, quarantine_started_at_s=0.0),), {}, {}, {}, EPOCH + 1, ts=NOW + 10)
+    _ = _write_v2(cand, EPOCH + 1, "cand-b", (CheckpointEntry(PAIR, HealthState.LIVE, 0, 0.0, NOW + 10, EPOCH + 1, 1, quarantine_started_at_s=0.0),), {}, {}, c_b, EPOCH, ts=NOW + 10)
+    c_cache.write_bytes(c_b_bytes)
+    h_b = c_health.read_bytes()
+    _ = prepare_cutover(donor_b, cand, now_s=NOW + 10)
+    assert c_health.with_name(f"{c_health.name}.superseded.{int(NOW + 10)}").read_bytes() == h_b and not c_cache.with_name(f"{c_cache.name}.superseded.{int(NOW + 10)}").exists()
+    assert reverse_cutover(donor_b, cand, restore_pre_publish=True, now_s=NOW + 10) == donor_b
+    assert c_health.read_bytes() == h_b and c_cache.read_bytes() == c_b_bytes

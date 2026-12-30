@@ -191,6 +191,16 @@ def test_configured_http_real_dispatch(runtime: SlidingQuarantineRuntime, http_s
         assert headers["Authorization"] == "Bearer " + ("test-api-key" if kind == "passthrough" else "test-access-token")
         assert len(requests) == (1 if kind == "passthrough" else 2)
 
+def test_cancel_during_completion_check_raises_binding_removed(http_stub: tuple[int, HttpRequests], monkeypatch: pytest.MonkeyPatch) -> None:
+    sender = sq_probe_senders.ConfiguredHttpProbeSender(source("configured-http", "passthrough", http_stub[0]))
+    def _cancel(_body: str) -> str | None:
+        sender.cancel_event.set()
+        return None
+    monkeypatch.setattr(sq_probe_senders, "probe_completion_reason", _cancel)
+    with pytest.raises(ProbeUnavailable, match="probe_binding_removed"):
+        _ = sender(target("configured-http", "passthrough", 1), {"messages": [{"role": "user", "content": "OK"}]}, 1.0)
+    assert sender.cancel_event.is_set() and len(http_stub[1]) == 1
+
 def test_stdio_real_runner_uses_isolated_turn_contract(runtime: SlidingQuarantineRuntime, monkeypatch: pytest.MonkeyPatch) -> None:
     """VER-006: исполнитель запускает отдельный изолированный ход адаптера."""
     turns: list[TurnContext] = []

@@ -208,9 +208,10 @@ def _provider_refused(base_resp: object) -> bool:
     """Требует строгий int 0, если провайдер передал status_code."""
     if not isinstance(base_resp, dict):
         return False
-    code = cast(dict[str, object], base_resp).get("status_code")
-    if code is None:
+    resp = cast(dict[str, object], base_resp)
+    if "status_code" not in resp:
         return False
+    code = resp["status_code"]
     return isinstance(code, bool) or not isinstance(code, int) or code != 0
 
 
