@@ -18,11 +18,10 @@ from core.bridge_env_schema import validate_quarantine_v2_binding
 from core.shared_state_lease import atomic_replace_bytes
 from core.sq_bundle_store import BundleState, HealthBundleStore
 from core.sq_file_lock import file_lock
-from core.sq_legacy_quota import _CooldownStore  # pyright: ignore[reportPrivateUsage] -- atomic absolute-deadline merge
-from core.sq_mirror_fsm import record_expiry
-from core.sq_policy import validate_policy_config
+from core.sq_policy import ConfigSnapshot, validate_policy_config
 from core.sq_seed import (
-    DEFAULT_BUDGET_S, CutoverBudget, bundle_identity, read_cooldowns, seed_from_v1, validate_seed_paths,
+    DEFAULT_BUDGET_S, CutoverBudget, bundle_identity, merge_legacy_cooldowns,
+    read_cooldowns, restore_superseded_pair, seed_from_v1, validate_seed_paths,
 )
 from deploy.generation_invariants import GenerationPairSide, validate_sq_generation_isolation
 from deploy.rollout_model import Generation
@@ -121,14 +120,17 @@ def _validate(active: Generation, candidate: Generation) -> tuple[_Paths, _Paths
         raise CutoverError("Candidate requires an SQ bundle path")
     return source, target
 
-def candidate_store(candidate: Generation, limit: float) -> HealthBundleStore:
+def _candidate_config(candidate: Generation) -> ConfigSnapshot:
     env = effective_env(candidate)
     keys = ("max_pairs", "max_window_samples", "checkpoint_max_bytes", "file_lock_timeout_s", "file_lock_poll_s",
             "window_s", "quarantine_ttl_s", "failure_threshold")
     values = {k: json.loads(env[key]) for k in keys if (key := f"BRIDGE_SQ_{k.upper()}") in env}
     if timeout := env.get("BRIDGE_SQ_FLOCK_TIMEOUT_S", "").strip():
         values["file_lock_timeout_s"] = float(timeout)
-    config = validate_policy_config(values)
+    return validate_policy_config(values)
+
+def candidate_store(candidate: Generation, limit: float) -> HealthBundleStore:
+    config = _candidate_config(candidate)
     return HealthBundleStore(_paths(candidate).health, config=config,
                              file_lock_timeout_s=min(limit, config.file_lock_timeout_s))
 
@@ -164,21 +166,17 @@ class PreparedCutover:
         data = json.dumps(body, sort_keys=True).encode()
         return json.dumps(dict(body, marker_seal=hashlib.sha256(data).hexdigest()), sort_keys=True).encode()
 
-def _prepare(active: Generation, candidate: Generation, now: float, budget_s: float) -> PreparedCutover:
+def _prepare(active: Generation, candidate: Generation, now: float, budget_s: float, fence_fn: Callable[[], None] | None) -> PreparedCutover:
     budget = CutoverBudget.start(budget_s)
     source, target = _validate(active, candidate)
     target.health.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with file_lock(target.lock, file_lock_timeout_s=budget.remaining()):
         atomic_replace_bytes(target.marker, b'{"phase":"PREPARE"}', 0o600)
-        receipt = None
-        if not target.health.exists():
-            receipt = seed_from_v1(source.cache, target.cache, target.health, now_s=now,
-                                   donor_checkpoint_path=source.health, budget_s=budget.remaining())
+        receipt = seed_from_v1(source.cache, target.cache, target.health, now_s=now, donor_checkpoint_path=source.health, budget_s=budget.remaining(), fence_fn=fence_fn, config=_candidate_config(candidate))
         state, digest = _readback(candidate, now, budget)
-        if receipt is not None and (receipt.seal, receipt.epoch) != (state.seal, state.epoch):
+        if (receipt.seal, receipt.epoch) != (state.seal, state.epoch):
             raise CutoverError("SQ seed changed before sealing")
-        prepared = PreparedCutover(active, candidate, state.epoch, state.boot_id, state.seal, digest,
-                                   target.marker, uuid4().hex, budget_s)
+        prepared = PreparedCutover(active, candidate, state.epoch, state.boot_id, state.seal, digest, target.marker, uuid4().hex, budget_s)
         marker = prepared.marker_bytes(CutoverPhase.SEALED)
         try:
             atomic_replace_bytes(target.marker, marker, 0o600)
@@ -190,14 +188,12 @@ def _prepare(active: Generation, candidate: Generation, now: float, budget_s: fl
             raise
         return prepared
 
-def prepare_cutover(
-    active: Generation, candidate: Generation, *, now_s: float, budget_s: float = DEFAULT_BUDGET_S,
-) -> PreparedCutover:
-    """Prepare before bootstrap. Corrupt or foreign files are never silently reseeded."""
+def prepare_cutover(active: Generation, candidate: Generation, *, now_s: float, budget_s: float = DEFAULT_BUDGET_S, fence_fn: Callable[[], None] | None = None) -> PreparedCutover:
+    """Подготовить кандидата: безусловный перенос актуального состояния через sq_seed."""
     try:
         if budget_s == DEFAULT_BUDGET_S:
             budget_s = float(effective_env(candidate).get("BRIDGE_SQ_CUTOVER_BUDGET_S", budget_s))
-        return _prepare(active, candidate, now_s, budget_s)
+        return _prepare(active, candidate, now_s, budget_s, fence_fn)
     except (OSError, ValueError, TypeError, OverflowError, RecursionError) as error:
         raise CutoverError("SQ preparation failed") from error
 
@@ -274,21 +270,21 @@ def commit_cutover(prepared: PreparedCutover, probe_fn: Probe, publish_fn: Publi
         raise CutoverError("SQ cutover failed") from error
 
 
-def reverse_cutover(
-    old_active: Generation, failed_candidate: Generation, *, publish_fn: Publisher | None = None,
-    sync_post_publish_quotas: bool = False,
-) -> Generation:
-    """Only a published candidate can contribute new legacy deadlines on rollback."""
+def reverse_cutover(old_active: Generation, failed_candidate: Generation, *, publish_fn: Publisher | None = None, sync_post_publish_quotas: bool = False, restore_pre_publish: bool = False, fence_fn: Callable[[], None] | None = None, now_s: float | None = None) -> Generation:
+    """Трёхфазный откат: pre-publish архив, post-write перенос через sq_seed и публикация."""
     try:
+        budget = CutoverBudget.start()
         source, target = _validate(old_active, failed_candidate)
         target.health.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with file_lock(target.lock, file_lock_timeout_s=CutoverBudget.start().remaining()):
+        now = time.time() if now_s is None else now_s
+        with file_lock(target.lock, file_lock_timeout_s=budget.remaining()):
             atomic_replace_bytes(target.marker, b'{"phase":"PREPARE"}', 0o600)
-            if sync_post_publish_quotas:
-                records, _ = _CooldownStore(target.cache).load()
-                now = time.time()
-                if updates := {k: v for k, v in records.items() if record_expiry(v) > now}:
-                    _ = _CooldownStore(source.cache).save(updates)
+            if restore_pre_publish:
+                _ = restore_superseded_pair(target.health, target.cache)
+            if sync_post_publish_quotas and source.health.name.endswith(".v2.json"):
+                _ = seed_from_v1(target.cache, source.cache, source.health, now_s=now, donor_checkpoint_path=target.health, budget_s=budget.remaining(), fence_fn=fence_fn)
+            elif sync_post_publish_quotas:
+                merge_legacy_cooldowns(target.cache, source.cache, now_s=now)
             if publish_fn is not None:
                 publish_fn(old_active)
             atomic_replace_bytes(target.marker, b'{"phase":"ROLLED_BACK"}', 0o600)

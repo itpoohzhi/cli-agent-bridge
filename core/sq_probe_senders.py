@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import os
 import socket
 import ssl
@@ -20,9 +21,29 @@ from core.gopro_transport import build_outbound_headers
 from core.passthrough_autonomy import resolve_target_model
 from core.passthrough_headers import outbound_headers as passthrough_headers
 from core.sq_probe_contract import ProbeTarget, ProbeUnavailable, resolve_probe_model
-from core.sq_probe_http import build_probe_session_id, completed_probe_response
+from core.sq_probe_http import (
+    MAX_PROBE_BODY_BYTES,
+    ProbeResponseError,
+    build_probe_session_id,
+    probe_completion_reason,
+    probe_failure_reason,
+)
 
 _AUTH_FIELDS = ("api_key", "api_key_env", "api_key_ref")
+_LOGGER = logging.getLogger(__name__)
+_MAX_PROBE_TOKENS = 256
+_MAX_TOKENS_ENV = "BRIDGE_SQ_PROBE_MAX_TOKENS"
+
+
+def resolve_probe_max_tokens(value: object) -> int:
+    """Берёт лимит токенов из env или параметра; вне [1, 256] отклоняет пробу."""
+    raw = os.environ.get(_MAX_TOKENS_ENV, "").strip()
+    if raw:
+        value = int(raw) if raw.isascii() and raw.isdecimal() and len(raw) < 4 else None
+    tokens = value if isinstance(value, int) and not isinstance(value, bool) else 0
+    if not 1 <= tokens <= _MAX_PROBE_TOKENS:
+        raise ProbeUnavailable("probe_max_tokens_invalid")
+    return tokens
 
 
 class _ProbeSession:
@@ -38,12 +59,11 @@ class _ProbeSession:
         self.conn: http.client.HTTPConnection = conn
         self.target: ProbeTarget = target
         self.cancel_event: Event = cancel_event
+        self.max_bytes: int = min(target.response_max_bytes, MAX_PROBE_BODY_BYTES)
         self.stop: Event = Event()
         self.end: float = time.monotonic() + timeout_s
         self.wire_socket: socket.socket | None = None
-        self.watcher: Thread = Thread(
-            target=self._watch, name="sq-probe-http-cancel", daemon=True
-        )
+        self.watcher: Thread = Thread(target=self._watch, name="sq-probe-http-cancel", daemon=True)
 
     def abort(self) -> None:
         sock = self.wire_socket or self.conn.sock
@@ -58,23 +78,20 @@ class _ProbeSession:
         while not self.stop.wait(
             min(self.target.cleanup_s, max(0.0, self.end - time.monotonic()))
         ):
-            if (
-                self.target.cancel_event.is_set()
-                or self.cancel_event.is_set()
-                or time.monotonic() >= self.end
-            ):
+            cancelled = self.target.cancel_event.is_set() or self.cancel_event.is_set()
+            if cancelled or time.monotonic() >= self.end:
                 self.abort()
                 return
 
     def _read_auth_body(self, response: http.client.HTTPResponse) -> str:
         try:
-            body = response.read(self.target.response_max_bytes + 1)
+            body = response.read(self.max_bytes + 1)
         except (http.client.HTTPException, OSError):
             self.target.check_cancelled()
             if self.cancel_event.is_set():
                 raise ProbeUnavailable("probe_binding_removed") from None
             return ""
-        if len(body) > self.target.response_max_bytes:
+        if len(body) > self.max_bytes:
             return ""
         return body.decode("utf-8", errors="replace")
 
@@ -96,10 +113,13 @@ class _ProbeSession:
             if response.status in (401, 403):
                 text = self._read_auth_body(response)
             else:
-                body = response.read(self.target.response_max_bytes + 1)
-                if len(body) > self.target.response_max_bytes:
-                    raise OSError("probe_response_too_large")
-                text = body.decode("utf-8")
+                body = response.read(self.max_bytes + 1)
+                if len(body) > self.max_bytes:
+                    raise ProbeResponseError("probe_response_too_large", "oversize")
+                try:
+                    text = body.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise ProbeResponseError("probe_bad_utf8", "malformed") from None
             self.target.check_cancelled()
             if self.cancel_event.is_set():
                 raise ProbeUnavailable("probe_binding_removed")
@@ -112,13 +132,15 @@ class _ProbeSession:
         self, path: str, raw: bytes, headers: dict[str, str]
     ) -> tuple[int, dict[str, str], str]:
         result = self.exchange(path, raw, headers)
-        self.target.check_cancelled()
-        if self.cancel_event.is_set():
-            raise ProbeUnavailable("probe_binding_removed")
         if time.monotonic() >= self.end:
             raise TimeoutError("probe_deadline")
-        if 200 <= result[0] < 300 and not completed_probe_response(result[2]):
-            raise OSError("probe_incomplete_response")
+        if 200 <= result[0] < 300:
+            reason = probe_completion_reason(result[2])
+            self.target.check_cancelled()
+            if self.cancel_event.is_set():
+                raise ProbeUnavailable("probe_binding_removed")
+            if reason is not None:
+                raise ProbeResponseError("probe_incomplete_response", reason)
         return result
 
     def close(self) -> None:
@@ -128,15 +150,14 @@ class _ProbeSession:
 
 
 def _prepare_probe(
-    adapter: Any,
-    target: ProbeTarget,
-    payload: dict[str, object],
-    timeout_s: float,
+    adapter: Any, target: ProbeTarget, payload: dict[str, object], timeout_s: float
 ) -> tuple[http.client.HTTPConnection, str, bytes, tuple[Any, Any, Any] | None]:
     model = resolve_probe_model(adapter, target)
+    tokens = resolve_probe_max_tokens(payload.get("max_tokens", target.max_tokens))
     request: dict[str, object] = {
         **payload,
         "model": resolve_target_model(model, target.pair.model_id),
+        "max_tokens": tokens,
     }
     if adapter.kind != "gigachat_gopro_openai":
         http_conn = http.client.HTTPConnection(
@@ -150,16 +171,12 @@ def _prepare_probe(
         raise ProbeUnavailable("probe_credentials_unavailable")
     parts = urlsplit(credentials.base_url)
     ca = resolve_ca_file(os.environ.get(limits.ca_file_env), limits)
+    context = ssl.create_default_context(cafile=ca)
     https_conn = http.client.HTTPSConnection(
-        str(parts.hostname),
-        parts.port,
-        timeout=timeout_s,
-        context=ssl.create_default_context(cafile=ca),
+        str(parts.hostname), parts.port, timeout=timeout_s, context=context
     )
     safe_tokens = model.get("safe_input_tokens", limits.default_safe_input_tokens)
-    raw = adapter._build_payload(
-        request, request["model"], target.max_tokens, safe_tokens
-    )
+    raw = adapter._build_payload(request, request["model"], tokens, safe_tokens)
     return https_conn, adapter._chat_path(), raw, (credentials, limits, ca)
 
 
@@ -171,9 +188,7 @@ def _gopro_chat_headers(
         limits.token_path,
         b"",
         build_outbound_headers(
-            credentials.basic_authorization(),
-            limits,
-            accept="application/json",
+            credentials.basic_authorization(), limits, accept="application/json"
         ),
     )
     if status != 200:
@@ -182,10 +197,7 @@ def _gopro_chat_headers(
         token_body.encode()
     )
     return build_outbound_headers(
-        "Bearer " + token,
-        limits,
-        request_id=str(uuid4()),
-        session_id=str(uuid4()),
+        "Bearer " + token, limits, request_id=str(uuid4()), session_id=str(uuid4())
     )
 
 
@@ -244,6 +256,19 @@ class ConfiguredHttpProbeSender:
     def __call__(
         self, target: ProbeTarget, payload: dict[str, object], timeout_s: float
     ) -> tuple[int, dict[str, str], str]:
+        """Выполняет одну попытку и журналирует только безопасный код отказа."""
+        try:
+            result = self._attempt(target, payload, timeout_s)
+        except Exception as exc:
+            _LOGGER.info("sq_probe reason_code=%s", probe_failure_reason(exc))
+            raise
+        if not 200 <= result[0] < 300:
+            _LOGGER.info("sq_probe reason_code=%s", "http_error")
+        return result
+
+    def _attempt(
+        self, target: ProbeTarget, payload: dict[str, object], timeout_s: float
+    ) -> tuple[int, dict[str, str], str]:
         if not self.ready(target):
             raise ProbeUnavailable("probe_http_not_ready")
         self.target = target
@@ -251,11 +276,7 @@ class ConfiguredHttpProbeSender:
             self.adapter, target, payload, timeout_s
         )
         session = _ProbeSession(conn, target, self.cancel_event, timeout_s)
-        slots = (
-            self.adapter._gopro_slots
-            if gopro_ctx is not None
-            else self.adapter._slots
-        )
+        slots = self.adapter._slots if gopro_ctx is None else self.adapter._gopro_slots
         if not slots.acquire(blocking=False):
             raise ProbeUnavailable("probe_local_capacity_refused")
         session.watcher.start()
