@@ -31,6 +31,8 @@ CODEX_SHA = "c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2"
 MODELS = [
     ("gpt-6.1-sol", ["low", "medium", "high", "xhigh", "max"]),
     ("gpt-6.1-terra", ["low", "medium", "high"]),
+    ("gpt-6.2-sol", ["low", "medium", "high", "xhigh", "max"]),
+    ("gpt-6.3-astra", ["low", "medium", "high", "xhigh", "max"]),
 ]
 
 
@@ -141,6 +143,7 @@ def _fake_driver(monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(mod, "effective_env_for_service_tier", lambda env: {})
     monkeypatch.setattr(mod, "_zero_canon", lambda ctx, current: False)
     monkeypatch.setattr(mod, "enrich_service_tier_params", lambda params, **_: params)
+    monkeypatch.setattr(mod, "resolve_native_mcp_turn", lambda *a, **kw: (None, None))
     monkeypatch.setattr(
         mod,
         "build_turn_params",
@@ -158,7 +161,7 @@ def _fake_driver(monkeypatch: pytest.MonkeyPatch) -> Any:
     return SimpleNamespace(
         _state=state,
         _last_turn_state=None,
-        _ctx=lambda: SimpleNamespace(last_turn_proof=None, turn_proof=None),
+        _ctx=lambda: SimpleNamespace(last_turn_proof=None, turn_proof=None, commentary_tracker=None),
         _apply=apply,
     )
 

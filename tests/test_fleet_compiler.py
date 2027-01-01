@@ -234,10 +234,9 @@ def test_compile_is_byte_deterministic() -> None:
     assert fc.canonical_json(first.sidecar) == fc.canonical_json(second.sidecar)
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
-    # К прежнему бюджету добавились три поля image_limits, одна возможность бэкенда и 6 строк форматов (hydrogen/terra).
-    # Ещё две строки bridge_only для openkodo и opendesign.
-    assert len(standard.splitlines()) <= 3832 + 3 + 1 + 6 + 2
-    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1805  # После model-aware sizing fields.
+    # Лимит учитывает поля image proof.
+    assert len(standard.splitlines()) <= 4091
+    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1879  # После model-aware sizing fields.
 
 
 def test_input_order_does_not_change_output() -> None:

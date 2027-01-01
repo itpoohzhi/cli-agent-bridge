@@ -61,9 +61,11 @@ models_overrides:
       proof:
         method: passthrough-image-url
         impl_version: 1
+        model_id: gemini-4-hydrogen
         formats: [image/png, image/jpeg, image/gif, image/webp]
-        efforts_proven: [high]
-        verified_at: '2026-12-28'
+        efforts_proven: [low, medium, high]
+        verified_at: '2027-01-01'
+        receipt_ref: 'agy-gap-probe-receipt.json'
   gemini-4-neon:
     name: Gemini 4 Neon (AGY)
     efforts: [low, medium, high, xhigh]
@@ -78,9 +80,11 @@ models_overrides:
       proof:
         method: passthrough-image-url
         impl_version: 1
+        model_id: gemini-4-neon
         formats: [image/png, image/jpeg, image/gif, image/webp]
-        efforts_proven: [high]
-        verified_at: '2026-12-28'
+        efforts_proven: [low, medium, high]
+        verified_at: '2027-01-01'
+        receipt_ref: 'agy-gap-probe-receipt.json'
   gemini-helium:
     name: Gemini Helium (AGY)
     efforts: [low, medium, high, xhigh]
@@ -95,9 +99,11 @@ models_overrides:
       proof:
         method: passthrough-image-url
         impl_version: 1
+        model_id: gemini-helium
         formats: [image/png, image/jpeg, image/gif, image/webp]
-        efforts_proven: [medium, high, xhigh]
-        verified_at: '2026-12-25'
+        efforts_proven: [low, medium, high, xhigh]
+        verified_at: '2027-01-01'
+        receipt_ref: 'agy-gap-probe-receipt.json'
   gemini-pro-orchestrator:
     name: Gemini Pro Orchestrator (AGY)
     efforts: ['off']

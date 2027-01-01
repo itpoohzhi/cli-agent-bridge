@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import cast
 
 MULTIMODAL_MODELS: tuple[str, ...] = (
@@ -13,7 +13,6 @@ MULTIMODAL_MODELS: tuple[str, ...] = (
     "gemini-4-hydrogen",
     "gemini-4-neon",
     "gemini-helium",
-    "gemini-pro-orchestrator",
     "gemini-3.8-flash",
     "muse-ember-1.0",
     "muse-ember-1.1",
@@ -23,22 +22,31 @@ MULTIMODAL_MODELS: tuple[str, ...] = (
 def supports_images(model_entry: object = None, model_id: str = "") -> bool:
     """Проверяет, поддерживает ли модель обработку изображений.
 
-    Поддерживает dict, объект или model_id:
-    - наличие 'image' в поле 'input' (case-insensitive)
-    - ИЛИ совпадение model_id (или префикса) с MULTIMODAL_MODELS
+    Явный статус images.status == 'unsupported' запрещает изображения.
+    Иначе учитываются 'image' в input (без учёта регистра) и legacy-имена.
     """
-    raw = None
     if isinstance(model_entry, dict):
-        raw = cast(dict[str, object], model_entry).get("input")
-        if not model_id and "id" in model_entry:
-            model_id = str(cast(dict[str, object], model_entry).get("id", ""))
-    elif model_entry is not None:
+        entry = cast(dict[str, object], model_entry)
+        images = entry.get("images")
+        raw = entry.get("input")
+        if not model_id and "id" in entry:
+            model_id = str(entry["id"])
+    else:
+        images = cast(object, getattr(model_entry, "images", None))
         raw = cast(object, getattr(model_entry, "input", None))
         if not model_id and hasattr(model_entry, "id"):
             model_id = str(cast(object, getattr(model_entry, "id", "")))
 
+    status = (
+        _route_mapping(images).get("status")
+        if isinstance(images, Mapping)
+        else cast(object, getattr(images, "status", None))
+    )
+    if status == "unsupported":
+        return False
+
     if isinstance(raw, (list, tuple, set, frozenset)):
-        if any(str(item).strip().lower() == "image" for item in cast(Sequence[object], raw)):
+        if any(str(item).strip().lower() == "image" for item in cast(Iterable[object], raw)):
             return True
 
     mid = (model_id or "").strip().lower()

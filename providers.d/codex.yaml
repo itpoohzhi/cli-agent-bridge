@@ -69,10 +69,21 @@ models_overrides:
     safe_input_tokens: 340000
     effective_context_bp: 9500
     max_tokens: 64000
-    input: [text]
+    input: [text, image]
     images:
       cli_registry: explicit_supported
-      status: unverified
+      status: confirmed
+      method: codex-inline-image
+      proof:
+        method: codex-inline-image
+        impl_version: 1
+        model_id: gpt-6.2-sol
+        binary_sha256: c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2
+        native_binary_sha256: 6d04966587a2a8e4673cb93d1e2ea42c750b2f47e2f81ee2df87b02329de57f2
+        formats: [image/png, image/jpeg, image/gif, image/webp]
+        efforts_proven: [low, medium, high, xhigh, max]
+        verified_at: '2027-01-01'
+        receipt_ref: 'codex-image-probe-receipt.json'
   gpt-6.3-astra:
     name: GPT-6.3 Astra (Codex resident)
     efforts: [low, medium, high, xhigh, max]
@@ -81,10 +92,21 @@ models_overrides:
     safe_input_tokens: 200000
     effective_context_bp: 9500
     max_tokens: 128000
-    input: [text]
+    input: [text, image]
     images:
       cli_registry: explicit_supported
-      status: unverified
+      status: confirmed
+      method: codex-inline-image
+      proof:
+        method: codex-inline-image
+        impl_version: 1
+        model_id: gpt-6.3-astra
+        binary_sha256: c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2
+        native_binary_sha256: 6d04966587a2a8e4673cb93d1e2ea42c750b2f47e2f81ee2df87b02329de57f2
+        formats: [image/png, image/jpeg, image/gif, image/webp]
+        efforts_proven: [low, medium, high, xhigh, max]
+        verified_at: '2027-01-01'
+        receipt_ref: 'codex-image-probe-receipt.json'
 params:
   effort_field: reasoning_effort
   adaptive_whitelist: [reasoning_effort, thinking, temperature, top_p]

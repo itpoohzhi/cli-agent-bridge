@@ -13,6 +13,7 @@ from core.delivery_methods import (
     RESIDENT_INLINE_METHODS as _RESIDENT_INLINE_METHODS,
 )
 from core.effort_policy import EFFORT_LEVELS as _RANKED_EFFORT_LEVELS
+from core.image_proof_contract import is_sha256_hex, proof_binding_reason
 from core.routing_contract import FleetViolation
 from core.routing_schema import RoutingDocument, validate_model_routing
 
@@ -29,7 +30,10 @@ _PROOF_KEYS = frozenset({
 _PASSTHROUGH_PROOF_KEYS = frozenset({
     "method", "impl_version", "formats", "efforts_proven", "verified_at",
 })
-_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_OPTIONAL_PROOF_STRINGS = frozenset({
+    "model_id", "native_binary_sha256", "receipt_ref", "proof_binding_digest",
+})
+_FLAT_KNOWN_KEYS = _PASSTHROUGH_PROOF_KEYS | _OPTIONAL_PROOF_STRINGS | {"unsupported_formats"}
 
 
 class BackendState(TypedDict):
@@ -45,6 +49,7 @@ class NormalizedImages(TypedDict):
     cli_registry: str
     method: str | None
     proof: object
+    unsupported_formats: NotRequired[list[str]]
 
 
 class NormalizedModel(TypedDict):
@@ -68,11 +73,26 @@ def _str_list(value: object) -> TypeGuard[list[str]]:
     )
 
 
+def _image_mimes(value: object) -> TypeGuard[list[str]]:
+    return _str_list(value) and all(item.startswith("image/") for item in value)
+
+
+def _unsupported_formats(
+    source: Mapping[str, object], mid: str, formats: Sequence[str] = (),
+) -> list[str] | None:
+    if "unsupported_formats" not in source:
+        return None
+    unsupported = source["unsupported_formats"]
+    if not _image_mimes(unsupported):
+        raise FleetViolation("confirmed_proof_malformed", mid)
+    supported = {mime.strip().lower() for mime in formats}
+    if not supported.isdisjoint(mime.strip().lower() for mime in unsupported):
+        raise FleetViolation("confirmed_proof_malformed", mid)
+    return unsupported
+
+
 def _model_backend(
-    item: Mapping[str, object],
-    mid: str,
-    schema: int,
-    backends: Mapping[str, BackendState],
+    item: Mapping[str, object], mid: str, schema: int, backends: Mapping[str, BackendState],
 ) -> str:
     if schema != 3:
         return "droid"
@@ -95,22 +115,22 @@ def _model_efforts(item: Mapping[str, object], mid: str) -> list[str]:
     return efforts
 
 
-def _proof_fields_ok(proof: Mapping[str, object], method: str) -> bool:
-    version, formats = proof.get("impl_version"), proof.get("formats")
-    return (_PASSTHROUGH_PROOF_KEYS.issubset(proof)
-            and type(version) is int and version == IMPLEMENTED_METHODS.get(method)
-            and _str_list(formats) and bool(formats)
-            and all(item.startswith("image/") for item in formats))
-
-
 def _passthrough_proof_header(proof: Mapping[str, object], mid: str, method: str) -> None:
+    version, formats = proof.get("impl_version"), proof.get("formats")
     verified = proof.get("verified_at")
-    if (not _proof_fields_ok(proof, method)
-        or not isinstance(verified, str) or not re.match(r"^\d{4}-\d{2}-\d{2}(?:$|T)", verified)
-        or any(not isinstance(value, str) for key, value in proof.items()
-               if key not in _PASSTHROUGH_PROOF_KEYS)
-        or (method in _RESIDENT_INLINE_METHODS
-            and not _SHA256_HEX.fullmatch(str(proof.get("binary_sha256"))))):
+    if (
+        not _PASSTHROUGH_PROOF_KEYS.issubset(proof)
+        or proof.get("method") != method
+        or type(version) is not int
+        or version != IMPLEMENTED_METHODS.get(method)
+        or not _image_mimes(formats) or not formats
+        or not isinstance(verified, str)
+        or not re.match(r"^\d{4}-\d{2}-\d{2}(?:$|T)", verified)
+        or any(
+            not isinstance(value, str) for key, value in proof.items() if key not in _FLAT_KNOWN_KEYS
+        )
+        or (method in _RESIDENT_INLINE_METHODS and not is_sha256_hex(proof.get("binary_sha256")))
+    ):
         raise FleetViolation("confirmed_proof_malformed", mid)
     try:
         _ = datetime.fromisoformat(verified)
@@ -124,17 +144,14 @@ def _proof_header(raw: object, mid: str, method: object) -> Mapping[str, object]
     proof = cast(Mapping[str, object], raw)
     if isinstance(method, str) and method in _FLAT_PROOF_METHODS:
         _passthrough_proof_header(proof, mid, method)
-        if proof.get("method") != method:
-            raise FleetViolation("confirmed_proof_malformed", mid)
         return proof
-    if not _PROOF_KEYS.issubset(proof):
-        raise FleetViolation("confirmed_proof_malformed", mid)
-    if not isinstance(proof.get("droid_version"), str):
-        raise FleetViolation("confirmed_proof_malformed", mid)
-    digest = proof.get("droid_binary_sha256")
-    if not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
-        raise FleetViolation("confirmed_proof_malformed", mid)
-    if proof.get("method") != method or type(proof.get("impl_version")) is not int:
+    if (
+        not _PROOF_KEYS.issubset(proof)
+        or not isinstance(proof.get("droid_version"), str)
+        or not is_sha256_hex(proof.get("droid_binary_sha256"))
+        or proof.get("method") != method
+        or type(proof.get("impl_version")) is not int
+    ):
         raise FleetViolation("confirmed_proof_malformed", mid)
     return proof
 
@@ -142,45 +159,35 @@ def _proof_header(raw: object, mid: str, method: object) -> Mapping[str, object]
 def validate_proof(
     model_id: str, images: Mapping[str, object], method: object, efforts: Sequence[str]
 ) -> None:
-    """Сохраняет причины отказа прежнего публичного валидатора proof."""
+    """Проверяет proof и его привязку, принимая legacy proof без model_id."""
     raw = images.get("proof")
     if raw is None:
         raise FleetViolation("confirmed_proof_missing", model_id)
     proof = _proof_header(raw, model_id, method)
-    if not _str_list(proof.get("formats")):
+    formats, proven = proof.get("formats"), proof.get("efforts_proven")
+    if not _str_list(formats) or not _str_list(proven):
         raise FleetViolation("confirmed_proof_malformed", model_id)
-    proven = proof.get("efforts_proven")
-    if not _str_list(proven):
-        raise FleetViolation("confirmed_proof_malformed", model_id)
-    if (
-        not proven
-        or len(set(proven)) != len(proven)
-        or any(p not in efforts for p in proven)
-    ):
+    if not proven or len(set(proven)) != len(proven) or any(p not in efforts for p in proven):
         raise FleetViolation("confirmed_efforts_proven_invalid", model_id)
-
-
-def _image_consistency(
-    images: Mapping[str, object], input_types: list[str], mid: str
-) -> None:
-    status = images["status"]
-    if images.get("cli_registry") == "explicit_unsupported" and status != "unsupported":
-        raise FleetViolation("status_inconsistent", mid)
-    if status in ("unsupported", "unverified") and (
-        images.get("method") is not None
-        or [kind for kind in input_types if kind != "tools"] != ["text"]
-    ):
-        raise FleetViolation("status_inconsistent", mid)
+    reason = proof_binding_reason(model_id, proof)
+    if reason:
+        raise FleetViolation(reason, model_id)
+    if any(key in proof and not isinstance(proof[key], str) for key in _OPTIONAL_PROOF_STRINGS):
+        raise FleetViolation("confirmed_proof_malformed", model_id)
+    _ = _unsupported_formats(proof, model_id, formats)
+    _ = _unsupported_formats(images, model_id, formats)
 
 
 def _image_capabilities(
-    mid: str,
-    images: Mapping[str, object],
-    inputs: list[str],
-    efforts: list[str],
-    image_probe: bool,
+    mid: str, images: Mapping[str, object], inputs: list[str], efforts: list[str], image_probe: bool,
 ) -> None:
     status, method = images["status"], images.get("method")
+    if images.get("cli_registry") == "explicit_unsupported" and status != "unsupported":
+        raise FleetViolation("status_inconsistent", mid)
+    if status in ("unsupported", "unverified") and (
+        method is not None or [kind for kind in inputs if kind != "tools"] != ["text"]
+    ):
+        raise FleetViolation("status_inconsistent", mid)
     image_inputs = {"text", "image"}.issubset(inputs)
     if status == "confirmed":
         if method is None:
@@ -207,7 +214,6 @@ def _model_images(
     inputs = item.get("input", ["text"])
     if not _str_list(inputs):
         raise FleetViolation("status_inconsistent", mid)
-    _image_consistency(images, inputs, mid)
     _image_capabilities(mid, images, inputs, efforts, image_probe)
     method = images.get("method")
     if method is not None and (
@@ -215,12 +221,16 @@ def _model_images(
     ):
         raise FleetViolation("method_not_implemented", mid)
     default_registry = "implicit_supported" if images["status"] == "unverified" else ""
-    return NormalizedImages(
+    result = NormalizedImages(
         status=str(images["status"]),
         cli_registry=str(images.get("cli_registry", default_registry) or ""),
         method=method,
         proof=images.get("proof"),
     )
+    unsupported = _unsupported_formats(images, mid)
+    if unsupported is not None:
+        result["unsupported_formats"] = unsupported
+    return result
 
 
 def _model_routing(
@@ -235,9 +245,7 @@ def _model_routing(
 
 
 def _model_enabled(
-    backend_id: str,
-    backends: Mapping[str, BackendState],
-    routing: RoutingDocument | None,
+    backend_id: str, backends: Mapping[str, BackendState], routing: RoutingDocument | None,
 ) -> bool:
     if routing is None:
         return backends[backend_id]["enabled"]
@@ -250,29 +258,6 @@ def _context_window(item: Mapping[str, object], mid: str) -> int:
         return int(cast(int | str, item.get("context_window") or 0))
     except (ValueError, TypeError, OverflowError) as error:
         raise FleetViolation("context_window_invalid", mid) from error
-
-
-def _model_record(
-    item: Mapping[str, object],
-    mid: str,
-    backend_id: str,
-    efforts: list[str],
-    images: NormalizedImages,
-) -> NormalizedModel:
-    result = NormalizedModel(
-        id=mid,
-        backend=backend_id,
-        name=str(item.get("name") or mid),
-        efforts=list(efforts),
-        default_effort=str(item["default_effort"]),
-        context_window=_context_window(item, mid),
-        input=list(cast(list[str], item.get("input", ["text"]))),
-        images=images,
-    )
-    upstream_model = item.get("upstream_model")
-    if isinstance(upstream_model, str) and upstream_model.strip():
-        result["upstream_model"] = upstream_model.strip()
-    return result
 
 
 def normalize_model(
@@ -293,7 +278,19 @@ def normalize_model(
     routing = _model_routing(item, mid, backends)
     if not _model_enabled(backend_id, backends, routing):
         return None
-    result = _model_record(item, mid, backend_id, efforts, images)
+    result = NormalizedModel(
+        id=mid,
+        backend=backend_id,
+        name=str(item.get("name") or mid),
+        efforts=list(efforts),
+        default_effort=str(item["default_effort"]),
+        context_window=_context_window(item, mid),
+        input=list(cast(list[str], item.get("input", ["text"]))),
+        images=images,
+    )
+    upstream_model = item.get("upstream_model")
+    if isinstance(upstream_model, str) and upstream_model.strip():
+        result["upstream_model"] = upstream_model.strip()
     if routing is not None:
         result["routing"] = routing
     return result

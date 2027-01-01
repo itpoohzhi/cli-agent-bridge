@@ -578,8 +578,9 @@ def check_live_droid(cat, launcher, report):
 
 
 def check_image_census(path, cat, profiles, report):
-    """(10) --image-census: класс III, привязка proof к версии/sha бинаря, множества."""
-    errs = []
+    """(10) --image-census: делегирует проверку в core.image_census."""
+    from core import image_census
+
     info = {"path": str(path)}
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -587,98 +588,14 @@ def check_image_census(path, cat, profiles, report):
     except (OSError, ValueError) as exc:
         report.add("image_census", ["census не читается: %s" % exc], info)
         return
-    confirmed = set(census.get("confirmed") or [])
-    per_model = census.get("per_model") or {}
-    formats_proven = set(census.get("formats_proven") or [])
-    status = {
-        m.get("id"): (m.get("images") or {}).get("status")
-        for m in cat.get("models") or []
-    }
-    input_map = {
-        m.get("id"): ("image" in (m.get("input") or []))
-        for m in cat.get("models") or []
-    }
-    fleet_confirmed = {mid for mid, st in status.items() if st == "confirmed"}
-    info["fleet_confirmed"] = sorted(fleet_confirmed)
-    info["census_confirmed"] = sorted(confirmed)
-    if fleet_confirmed != confirmed:
-        errs.append(
-            "множества confirmed fleet/census различаются: %r != %r"
-            % (sorted(fleet_confirmed), sorted(confirmed))
-        )
-    if any(st == "probe" for st in status.values()):
-        errs.append("probe в боевом каталоге запрещён")
-    for name, parsed in profiles.items():
-        if not parsed:
-            continue
-        advertised = []
-        for model in parsed.get("models") or []:
-            if isinstance(model, dict) and "image" in (model.get("input") or []):
-                advertised.append(model.get("id"))
-        info["advertised_" + name] = sorted(advertised)
-        if set(advertised) != confirmed:
-            errs.append(
-                "реклама %s (%r) != census confirmed (%r)"
-                % (name, sorted(advertised), sorted(confirmed))
-            )
-    if not set((cat.get("image_limits") or {}).get("types") or []) <= formats_proven:
-        errs.append(
-            "image_limits.types ⊄ census.formats_proven: %r"
-            % sorted(
-                set((cat.get("image_limits") or {}).get("types") or []) - formats_proven
-            )
-        )
-    technical = cat.get("technical_ref") or {}
-    binary_path = expand(technical.get("droid_binary_path") or "")
-    for model in cat.get("models") or []:
-        mid = model.get("id")
-        if status.get(mid) != "confirmed":
-            if input_map.get(mid):
-                errs.append("input image без confirmed: " + str(mid))
-            continue
-        proof = (model.get("images") or {}).get("proof") or {}
-        if proof.get("impl_version") != METHOD_IMPL_VERSIONS.get(proof.get("method")):
-            errs.append("proof.impl_version не совпадает с реализацией: " + str(mid))
-        if sorted(proof.get("efforts_proven") or []) != sorted(
-            model.get("efforts") or []
-        ):
-            errs.append("класс III (proof.efforts_proven != efforts): " + str(mid))
-        pm = per_model.get(mid) or {}
-        if pm.get("efforts_missing"):
-            errs.append(
-                "census.efforts_missing непуст: %s %r"
-                % (mid, pm.get("efforts_missing"))
-            )
-        if sorted((census.get("efforts_proven") or {}).get(mid) or []) != sorted(
-            model.get("efforts") or []
-        ):
-            errs.append("census.efforts_proven != efforts: " + str(mid))
-        try:
-            live_sha = sha256_file(binary_path)
-        except OSError as exc:
-            errs.append("бином droid не читается (%s): %s" % (binary_path, exc))
-            live_sha = None
-        if live_sha and proof.get("droid_binary_sha256") != live_sha:
-            errs.append("proof.droid_binary_sha256 != sha файла бинаря: " + str(mid))
-        if census.get("droid_binary_sha256") and proof.get(
-            "droid_binary_sha256"
-        ) != census.get("droid_binary_sha256"):
-            errs.append(
-                "proof.droid_binary_sha256 != census.droid_binary_sha256: " + str(mid)
-            )
-        if census.get("droid_version") and proof.get("droid_version") != census.get(
-            "droid_version"
-        ):
-            errs.append("proof.droid_version != census.droid_version: " + str(mid))
-        if census.get("census_sha256") and proof.get("census_sha256") != census.get(
-            "census_sha256"
-        ):
-            errs.append("proof.census_sha256 != census.census_sha256: " + str(mid))
-        if proof.get("census_sha256") and proof.get("census_sha256") != sha256_file(
-            path
-        ):
-            errs.append("proof.census_sha256 != sha файла census: " + str(mid))
-    report.add("image_census", errs, info)
+    errs, details = image_census.evaluate_image_census(
+        census,
+        cat,
+        profiles,
+        file_sha256=sha256_file,
+        census_sha256=sha256_file(path),
+    )
+    report.add("image_census", errs, {**info, **details})
 
 
 
