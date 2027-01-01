@@ -258,7 +258,7 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
                 log_pool_retire("turn_not_clean", "execute")
                 _LOG.info("resident_live_parser_error error_kind=%s", kind)
                 return _replace(stream.fail(err, error_kind=kind), state="live_invalidated") if stream is not None else TurnResult(state="live_invalidated", rc=1, err=err, error_kind=kind)
-            log_pool_retire("exception", "execute")
+            log_pool_retire("exception", "execute", exc=exc)
             return stream.fail(str(exc) or type(exc).__name__) if stream is not None else TurnResult(state="error", rc=1, err=str(exc) or type(exc).__name__)
         owned, should_retire, retire_cause = self._release(slot, epoch, fingerprint, checkpoint)
         if not owned:

@@ -286,7 +286,7 @@ def _parse_tool_call_block(
     verdict = _tce.extract_tool_call_name_strict(stripped, tool_schemas=_envelope_schemas(tool_schemas), hoist_enabled=envelope_hoist_enabled, conflict_guard_enabled=envelope_conflict_guard_enabled)
     if verdict.kind in (_tce.EnvelopeKind.NAME_CONFLICT, _tce.EnvelopeKind.WRONG_ENVELOPE_ARGS_ONLY):
         return None
-    if verdict.kind is _tce.EnvelopeKind.HOISTED and verdict.name is not None:
+    if (verdict.kind is _tce.EnvelopeKind.HOISTED or (verdict.kind is _tce.EnvelopeKind.STANDARD and verdict.reason == "flat_lift")) and verdict.name is not None:
         name, arguments = _canonical_tool_invocation(verdict.name, verdict.arguments or {}, tool_schemas)
         return {"name": name, "arguments": arguments}
     allowed, required = _schema_arg_keys(stripped, tool_schemas) if json_repair_enabled else (None, None)

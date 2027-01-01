@@ -9,6 +9,8 @@ from enum import Enum
 from math import isfinite
 from typing import Never, cast
 
+from core.tool_envelope_normalizer import allows_operations_nested_name, has_structural_tag, lift_flat_envelope
+from core.tool_tail_contract import parse_object_with_allowed_tail
 from core.tool_schema_subset import JsonSchema, normalize_tool_schemas, validate_schema_subset
 
 
@@ -110,8 +112,10 @@ def _name_conflicts(
         return True
     props = schema.get("properties")
     declaration = cast("JsonSchema", props).get("name") if isinstance(props, Mapping) else None
+    if not isinstance(declaration, Mapping):
+        return not allows_operations_nested_name(top_name, arguments, schemas)
     return (
-        not isinstance(declaration, Mapping) or declaration.get("type") != "string"
+        declaration.get("type") != "string"
         or not validate_schema_subset(arguments, schema).valid
     )
 
@@ -184,12 +188,23 @@ def _top_name_rejection(
     return None
 
 
+def _flat_lift_verdict(lifted: Mapping[str, object]) -> EnvelopeVerdict:
+    return EnvelopeVerdict(
+        EnvelopeKind.STANDARD, cast("str", lifted["name"]), cast("dict[str, object]", lifted["arguments"]),
+        "flat_lift", EnvelopeKind.STANDARD.value,
+    )
+
+
 def _classify_object(
     obj: dict[str, object], tool_schemas: object, hoist_enabled: bool, conflict_guard_enabled: bool,
 ) -> EnvelopeVerdict:
     other = EnvelopeKind.WRONG_ENVELOPE_OTHER
     top_name, arguments = _extract_target(obj)
     if arguments is None:
+        if "arguments" not in obj and "name" in obj:
+            lifted = lift_flat_envelope(obj, "", tool_schemas)
+            if lifted is not None:
+                return _flat_lift_verdict(lifted)
         return _reject(other, "arguments_not_object")
     if top_name is not None and (rej := _top_name_rejection(top_name, arguments, tool_schemas, conflict_guard_enabled)) is not None:
         return rej
@@ -216,6 +231,16 @@ def extract_tool_call_name_strict(
         return _reject(invalid, "non_finite_number", telemetry_class="other_syntax")
     except json.JSONDecodeError as error:
         reason = "trailing_after_json" if error.msg == "Extra data" else "other_syntax"
+        if error.msg == "Extra data" and not has_structural_tag(raw):
+            tail_parsed = parse_object_with_allowed_tail(raw, max_extra_braces=1, strict=True)
+            if (
+                tail_parsed.ok and tail_parsed.obj is not None and tail_parsed.tail_kind == "extra_braces"
+                and "arguments" not in tail_parsed.obj
+            ):
+                tail_str = raw.lstrip(" \t\r\n")[tail_parsed.end_pos:]
+                lifted = lift_flat_envelope(tail_parsed.obj, tail_str, tool_schemas)
+                if lifted is not None:
+                    return _flat_lift_verdict(lifted)
         return _reject(invalid, reason, telemetry_class=reason)
     except (ValueError, RecursionError):
         return _reject(invalid, "other_syntax", telemetry_class="other_syntax")
