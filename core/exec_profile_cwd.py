@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import sys
@@ -14,7 +15,16 @@ from core.exec_profile_types import (
     ERR_INVALID_EXEC_CWD,
     ERR_SENSITIVE_CWD,
     CwdFacts,
+    CwdReasonDetail,
 )
+
+
+class _CwdError(ValueError):
+    """Отказ cwd_outside_roots с закрытой причиной; текст равен коду."""
+
+    def __init__(self, detail: CwdReasonDetail) -> None:
+        super().__init__(ERR_CWD_OUTSIDE_ROOTS)
+        self.detail: CwdReasonDetail = detail
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +148,7 @@ def _create_neutral(path: str) -> None:
         for part in path.strip("/").split("/"):
             info = os.fstat(fd)
             if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
-                raise ValueError(ERR_CWD_OUTSIDE_ROOTS)
+                raise _CwdError("neutral_chain_unsafe")
             try:
                 os.mkdir(part, mode=0o700, dir_fd=fd)
             except FileExistsError:
@@ -159,7 +169,7 @@ def _rooted_path(path: str, roots: tuple[str, ...]) -> tuple[str, str]:
             if _within(path, candidate):
                 relative = os.path.relpath(path, candidate)
                 return canonical, os.path.normpath(os.path.join(canonical, relative))
-    raise ValueError(ERR_CWD_OUTSIDE_ROOTS)
+    raise _CwdError("not_in_granted_roots")
 
 
 def _resolve_path(check: CwdCheckInput) -> tuple[str, str]:
@@ -187,7 +197,7 @@ def _resolve_path(check: CwdCheckInput) -> tuple[str, str]:
 def _inspect_open(check: CwdCheckInput) -> tuple[str, int, tuple[int, int]]:
     root, path = _resolve_path(check)
     if not verify_ancestor_chain_safe(root):
-        raise ValueError(ERR_CWD_OUTSIDE_ROOTS)
+        raise _CwdError("root_chain_unsafe")
     relative = os.path.relpath(path, root)
     parts = () if relative == "." else tuple(relative.split("/"))
     fd, identity = open_dir_nofollow(root, parts)
@@ -195,14 +205,23 @@ def _inspect_open(check: CwdCheckInput) -> tuple[str, int, tuple[int, int]]:
         if _sensitive(path, check.sensitive_roots, fd):
             raise ValueError(ERR_SENSITIVE_CWD)
         if not verify_ancestor_chain_safe(path) or os.path.realpath(path) != path:
-            raise ValueError(ERR_CWD_OUTSIDE_ROOTS)
+            raise _CwdError("cwd_chain_unsafe")
         current = os.stat(path, follow_symlinks=False)
         if (current.st_dev, current.st_ino) != identity:
-            raise ValueError(ERR_CWD_OUTSIDE_ROOTS)
+            raise _CwdError("identity_changed")
         return path, fd, identity
     except BaseException:
         close_fd_safely(fd)
         raise
+
+
+def _os_error_detail(exc: OSError) -> CwdReasonDetail:
+    """Сводит ошибку ФС к закрытой причине без пути и текста исключения."""
+    if isinstance(exc, FileNotFoundError):
+        return "cwd_missing"
+    if isinstance(exc, NotADirectoryError) or exc.errno in (errno.ENOTDIR, errno.ELOOP):
+        return "not_a_directory_or_symlink"
+    return "io_denied"
 
 
 def inspect_exec_cwd(check: CwdCheckInput, *, keep_dir_fd: bool = False) -> CwdFacts:
@@ -219,9 +238,20 @@ def inspect_exec_cwd(check: CwdCheckInput, *, keep_dir_fd: bool = False) -> CwdF
             ERR_SENSITIVE_CWD,
         ):
             code = ERR_INVALID_EXEC_CWD
-        return CwdFacts(provided, False, error_code=code, is_sensitive=code == ERR_SENSITIVE_CWD)
-    except OSError:
-        return CwdFacts(provided, False, error_code=ERR_CWD_OUTSIDE_ROOTS)
+        return CwdFacts(
+            provided,
+            False,
+            error_code=code,
+            is_sensitive=code == ERR_SENSITIVE_CWD,
+            reason_detail=exc.detail if isinstance(exc, _CwdError) else None,
+        )
+    except OSError as exc:
+        return CwdFacts(
+            provided,
+            False,
+            error_code=ERR_CWD_OUTSIDE_ROOTS,
+            reason_detail=_os_error_detail(exc),
+        )
     if not keep_dir_fd:
         close_fd_safely(fd)
     return CwdFacts(
