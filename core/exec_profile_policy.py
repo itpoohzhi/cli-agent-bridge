@@ -167,7 +167,7 @@ def _check_cwd_location(inp: ExecPolicyInput, effective: str) -> ExecDecision | 
         and facts.provided
         and not facts.inside_allowed_roots
     ):
-        return _deny(ERR_CWD_OUTSIDE_ROOTS, detail=facts.reason_detail)
+        return _deny(ERR_CWD_OUTSIDE_ROOTS, detail=facts.reason_detail or "not_in_granted_roots")
     return None
 
 

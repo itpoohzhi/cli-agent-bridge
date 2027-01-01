@@ -171,6 +171,8 @@ def test_each_detail_is_emitted_without_leaks(
     facts = inspect_exec_cwd(_arrange(detail, safe_root, monkeypatch), keep_dir_fd=True)
     # Точное равенство литералу исключает путь, корни, inode и текст исключения.
     assert facts.reason_detail == detail
+    # Инвариант производителя: невалидный cwd_outside_roots не бывает без причины.
+    assert facts.reason_detail is not None and facts.reason_detail in CLOSED_DETAILS
     assert facts.valid is False and facts.error_code == OUTSIDE
     assert facts.canonical_cwd is None and facts.dev_ino is None and facts.dir_fd is None
 
@@ -222,7 +224,8 @@ def test_policy_propagates_detail(valid: bool, detail: CwdReasonDetail | None) -
     assert not decision.allowed and decision.reject is not None
     assert decision.reject.http_status == 400
     assert decision.reject.code == decision.reject.reason == OUTSIDE
-    assert decision.reject.detail == detail
+    # Дефолт только для целого cwd вне корней; у невалидных фактов причина не подменяется.
+    assert decision.reject.detail == (detail or ("not_in_granted_roots" if valid else None))
 
 
 @pytest.mark.parametrize("headers", [None, {"Retry-After": "1"}])
