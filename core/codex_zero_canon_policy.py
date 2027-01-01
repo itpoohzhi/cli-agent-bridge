@@ -295,13 +295,13 @@ def _resolve_error_class(lower_msg: str, status_code: int | None, timeout_kind: 
         return "credential_unavailable"
     if _is_rate_limit(lower_msg, status_code):
         return _classify_rate_limit(lower_msg)
+    if local := next((c for c in ("slot_lease_timeout", "all_routes_open", "bridge_draining") if c in lower_msg), None):
+        return local
     if status_code == 503 or rl.text_is_overload(lower_msg):
         return "server_overloaded"
     if status_code == OVERFLOW_HTTP_STATUS or is_context_overflow_text(lower_msg):
         return OVERFLOW_ERROR_CODE
-    if any(m in lower_msg for m in _INCOMPLETE_KEYS):
-        return "upstream_incomplete_stream"
-    return "resident_protocol_failed"
+    return "upstream_incomplete_stream" if any(m in lower_msg for m in _INCOMPLETE_KEYS) else "resident_protocol_failed"
 
 
 def classify_error(
