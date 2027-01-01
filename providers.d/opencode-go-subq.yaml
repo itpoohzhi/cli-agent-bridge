@@ -62,10 +62,21 @@ models_overrides:
     default_effort: low
     context_window: 4194304
     max_tokens: 262144
-    input: [text]
+    input: [text, image]
     images:
-      cli_registry: explicit_unsupported
-      status: unsupported
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      unsupported_formats: [image/gif]
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        model_id: subq-savant-1.5
+        formats: [image/png, image/jpeg, image/webp]
+        unsupported_formats: [image/gif]
+        efforts_proven: [low]
+        verified_at: '2027-01-01'
+        receipt_ref: 'all-gaps-direct-formats-receipt.json'
 params:
   effort_field: reasoning_effort
   adaptive_whitelist: [reasoning_effort]

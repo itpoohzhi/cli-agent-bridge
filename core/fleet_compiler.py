@@ -215,6 +215,10 @@ def backend_entry(manifest: ProviderManifest) -> Dict[str, Any]:
             ref["version"] = fingerprint.version
         ref["binary_sha256"] = fingerprint.binary_sha256
         ref["binary_path"] = fingerprint.binary_path
+        if fingerprint.native_binary_path is not None:
+            ref["native_binary_path"] = fingerprint.native_binary_path
+        if fingerprint.native_binary_sha256 is not None:
+            ref["native_binary_sha256"] = fingerprint.native_binary_sha256
         entry["technical_ref"] = ref
     if bridge is not None:
         if bridge.options:

@@ -273,9 +273,16 @@ def test_fleet_proofs_and_png_only_collectors(monkeypatch: pytest.MonkeyPatch) -
     agy = {m["id"]: m for m in confirmed if m["backend"] == "agy"}
     assert dm.effective_formats(agy["gemini-4-hydrogen"], fleet) == _FOUR_FORMATS
     assert dm.effective_formats(agy["gemini-4-carbon"], fleet) == _PNG
-    expected = {"codex": 2, "muse": 5, "claude-p": 4}
+    expected = {"codex": 4, "muse": 5, "claude-p": 4}
     refs = [fleet["backends"][name]["technical_ref"] for name in expected]
     pins = {str(Path(ref["binary_path"]).expanduser()): str(ref["binary_sha256"]) for ref in refs}
+    pins.update(
+        {
+            str(Path(ref["native_binary_path"]).expanduser()): str(ref["native_binary_sha256"])
+            for ref in refs
+            if "native_binary_path" in ref and "native_binary_sha256" in ref
+        }
+    )
     monkeypatch.setattr(server, "FLEET", fleet)
     monkeypatch.setattr(server, "_file_sha256", pins.__getitem__)
     routes = [m for m in confirmed if m["backend"] in expected]
@@ -292,7 +299,11 @@ def test_fleet_proofs_and_png_only_collectors(monkeypatch: pytest.MonkeyPatch) -
         _assert_image_collector(model, fleet, effort)
 
 def _assert_image_collector(model: dict[str, object], fleet: dict[str, object], effort: str) -> None:
-    formats = _FOUR_FORMATS if model["id"] in {"gpt-6.1-sol", "gpt-6.1-terra"} else _PNG
+    formats = (
+        _FOUR_FORMATS
+        if model["id"] in {"gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"}
+        else _PNG
+    )
     assert dm.effective_formats(model, fleet) == formats
     with dm.attachment_set_scope():
         for fmt in ("png", "jpeg", "gif", "webp"):

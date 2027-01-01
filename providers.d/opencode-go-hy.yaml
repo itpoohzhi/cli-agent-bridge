@@ -44,10 +44,12 @@ models_overrides:
     default_effort: 'off'
     context_window: 1048576
     max_tokens: 65536
-    input: [text]
+    input: [text, image]
     images:
-      cli_registry: explicit_unsupported
-      status: unsupported
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof: {method: passthrough-image-url, impl_version: 1, model_id: hy4-flash, formats: [image/png, image/jpeg, image/gif, image/webp], efforts_proven: ['off'], verified_at: '2027-01-01', receipt_ref: 'all-gaps-direct-formats-receipt.json'}
 params:
   effort_field: reasoning_effort
   effort_map:

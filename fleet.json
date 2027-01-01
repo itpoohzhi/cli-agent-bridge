@@ -792,7 +792,9 @@
       "technical_ref": {
         "version": "0.177.4",
         "binary_sha256": "c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2",
-        "binary_path": "~/.local/bin/codex"
+        "binary_path": "~/.local/bin/codex",
+        "native_binary_path": "/opt/homebrew/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
+        "native_binary_sha256": "6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53"
       },
       "quota_group": "openai-codex",
       "params": {
@@ -2031,6 +2033,7 @@
         "proof": {
           "method": "passthrough-image-url",
           "impl_version": 1,
+          "model_id": "gemini-4-hydrogen",
           "formats": [
             "image/png",
             "image/jpeg",
@@ -2038,9 +2041,12 @@
             "image/webp"
           ],
           "efforts_proven": [
+            "low",
+            "medium",
             "high"
           ],
-          "verified_at": "2026-12-28"
+          "verified_at": "2027-01-01",
+          "receipt_ref": "agy-gap-probe-receipt.json"
         }
       }
     },
@@ -2068,6 +2074,7 @@
         "proof": {
           "method": "passthrough-image-url",
           "impl_version": 1,
+          "model_id": "gemini-4-neon",
           "formats": [
             "image/png",
             "image/jpeg",
@@ -2075,9 +2082,12 @@
             "image/webp"
           ],
           "efforts_proven": [
+            "low",
+            "medium",
             "high"
           ],
-          "verified_at": "2026-12-28"
+          "verified_at": "2027-01-01",
+          "receipt_ref": "agy-gap-probe-receipt.json"
         }
       }
     },
@@ -2105,6 +2115,7 @@
         "proof": {
           "method": "passthrough-image-url",
           "impl_version": 1,
+          "model_id": "gemini-helium",
           "formats": [
             "image/png",
             "image/jpeg",
@@ -2112,11 +2123,13 @@
             "image/webp"
           ],
           "efforts_proven": [
+            "low",
             "medium",
             "high",
             "xhigh"
           ],
-          "verified_at": "2026-12-25"
+          "verified_at": "2027-01-01",
+          "receipt_ref": "agy-gap-probe-receipt.json"
         }
       }
     },
@@ -2488,9 +2501,36 @@
       "default_effort": "low",
       "context_window": 500000,
       "max_tokens": 64000,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
         "cli_registry": "explicit_supported",
-        "status": "unverified"
+        "status": "confirmed",
+        "method": "codex-inline-image",
+        "proof": {
+          "method": "codex-inline-image",
+          "impl_version": 1,
+          "model_id": "gpt-6.2-sol",
+          "binary_sha256": "c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2",
+          "native_binary_sha256": "6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53",
+          "formats": [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp"
+          ],
+          "efforts_proven": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "verified_at": "2027-01-01",
+          "receipt_ref": "codex-image-probe-receipt.json"
+        }
       },
       "safe_input_tokens": 340000,
       "effective_context_bp": 9500
@@ -2509,9 +2549,36 @@
       "default_effort": "low",
       "context_window": 272000,
       "max_tokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
         "cli_registry": "explicit_supported",
-        "status": "unverified"
+        "status": "confirmed",
+        "method": "codex-inline-image",
+        "proof": {
+          "method": "codex-inline-image",
+          "impl_version": 1,
+          "model_id": "gpt-6.3-astra",
+          "binary_sha256": "c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2",
+          "native_binary_sha256": "6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53",
+          "formats": [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp"
+          ],
+          "efforts_proven": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "verified_at": "2027-01-01",
+          "receipt_ref": "codex-image-probe-receipt.json"
+        }
       },
       "safe_input_tokens": 200000,
       "effective_context_bp": 9500
@@ -3090,8 +3157,30 @@
       "default_effort": "low",
       "context_window": 1048000,
       "max_tokens": 32000,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "model_id": "kimi-k3.2-flash",
+          "formats": [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp"
+          ],
+          "efforts_proven": [
+            "low"
+          ],
+          "verified_at": "2027-01-01",
+          "receipt_ref": "kimi-k32-image-probe.json"
+        }
       }
     },
     {
@@ -3514,8 +3603,30 @@
       "default_effort": "high",
       "context_window": 1000000,
       "max_tokens": 65536,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "model_id": "deepseek-v4.1-flash",
+          "formats": [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2027-01-01",
+          "receipt_ref": "all-gaps-direct-formats-receipt.json"
+        }
       },
       "upstream_model": "deepseek-v4.1-flash-1214",
       "output_budget_injection": true,
@@ -3546,7 +3657,8 @@
             "upstream_model": "deepseek-v4.1-flash-1214",
             "max_tokens": 65536,
             "input": [
-              "text"
+              "text",
+              "image"
             ]
           }
         ]
@@ -3601,9 +3713,30 @@
       "default_effort": "off",
       "context_window": 1048576,
       "max_tokens": 65536,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "model_id": "hy4-flash",
+          "formats": [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp"
+          ],
+          "efforts_proven": [
+            "off"
+          ],
+          "verified_at": "2027-01-01",
+          "receipt_ref": "all-gaps-direct-formats-receipt.json"
+        }
       }
     },
     {
@@ -3654,9 +3787,35 @@
       "default_effort": "low",
       "context_window": 4194304,
       "max_tokens": 262144,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "unsupported_formats": [
+          "image/gif"
+        ],
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "model_id": "subq-savant-1.5",
+          "formats": [
+            "image/png",
+            "image/jpeg",
+            "image/webp"
+          ],
+          "unsupported_formats": [
+            "image/gif"
+          ],
+          "efforts_proven": [
+            "low"
+          ],
+          "verified_at": "2027-01-01",
+          "receipt_ref": "all-gaps-direct-formats-receipt.json"
+        }
       }
     },
     {

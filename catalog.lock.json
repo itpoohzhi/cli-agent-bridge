@@ -1,15 +1,15 @@
 {
-  "compiled_at": "2026-12-29T12:42:00Z",
+  "compiled_at": "2027-01-02T01:32:10+0300",
   "compiler_version": 1,
-  "fleet_sha256": "5e6598a6eb45ea20c4c9703bef7bb49cbde3133f567b5962c861bd52b9659a5d",
+  "fleet_sha256": "866b7091161b3366c1261e1a5c3b13b990a1dc92c0af921db44d39e7bb4d4cdb",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
       "_fleet.yaml": "1ff7133738acd57d116ce1adbdcb608e68a440566d3a6cd5275769c7b8881dc3",
-      "agy.yaml": "9923af71dd04612060929d0926b7d2cf159793fe3f6be749c7c36b6ed9d21779",
+      "agy.yaml": "5dd2e4d10280630dc8fb8962f1610060cbbf25ace3170a55ff6528ce242ee529",
       "claude-p.yaml": "01db036c35bdce837230468607586cc79380e1844c0d6a8bcd5b9361c5ceb2bf",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
-      "codex.yaml": "b2c42bc724731441c361028fab414e081dfb4371a147e135a140b0b026045a73",
+      "codex.yaml": "e1d9f2f6477be6bb3952e301cce16a9a5f17bacf686657505a215d487812db84",
       "dashscope-intl-k2.yaml": "ca41f670761df17cda3bb91c6b1f37630f02323c1c8f8b7f2ec4e00098559203",
       "dashscope-intl-k3.yaml": "6fb73ed3f555f155f9414c51d85fb795b2606aeffe0ae821730930ca5edd807a",
       "dashscope-intl-k4.yaml": "2c7980065dcb8f52a85f59b6ec41abf08a65552ee06ea0da4a030e75f67d6946",
@@ -27,21 +27,21 @@
       "openai-key-3.yaml": "5861a72e452d86474e6602475d4b33ed5519a87e1a1f86f7b3acd958f7a8b752",
       "opencode-go-breakglass.yaml": "aa3e0cc35386ad37e2485f61356f60491334338ffb47522d2af2595ad1cbf94d",
       "opencode-go-claude.yaml": "0f4a35a8d30284db478da16ddc175fb50a974444ba883c54c296ff96d52c6263",
-      "opencode-go-hy.yaml": "7ab4b98ae2fd2feb189a7de4641c3d0340ca265db4940e965b86f8085b29467a",
+      "opencode-go-hy.yaml": "25be5a2434d6a10a846d4f50c9c18c6c79032ef7feee34c1c993bc00de85ca63",
       "opencode-go-step.yaml": "4c5de56d591242ce80bc0506cfa4e226db0a1db14849f0c3959aa68f011958ed",
       "opencode-go-sub1.yaml": "d79991d708f15514e5a36cba47dd7519d9102e8f64f2c49fdfb0b27572490c14",
       "opencode-go-sub2.yaml": "6dc450f72aaae16da7bb2256aba259bd609fe90afd5cf9a05cc6fc073572dea6",
-      "opencode-go-subq.yaml": "305e9f4835fe818b5994aacb86c6029a597090fac94db82607fa68bc12b8e72f",
+      "opencode-go-subq.yaml": "0211115d8f46b17b348210c4db4f1a621bdfdea4b64fbe9187d5ef870db2b94a",
       "opencode-go.yaml": "51379d2799518ff56193f2bc33d4eade922454311cc73498954f76670862e172",
       "opencode-resident.yaml": "d9cefab2c89e7057720757a7a7af25325e77d53a91220b16ee93eb65692ec539",
       "opencode-zen-muse.yaml": "52531c95fddaca92bebcba28558365315504c76f4a016b78f9a7e8153f9fa4ff",
       "opencode-zen.yaml": "ca24adce371b253dff993156736ff2c1b00d5a473fcfb82d2dcf4af9e195cbfd",
-      "opendesign.yaml": "98a7d39719a1c58d57eea9295ce565ad0e305100a8cbe9799a5631363bc0367f",
-      "openkodo.yaml": "a1bdba838fb625413c06dade1d1f2fb8c8b4824f1c3bbc854d0e18dd7230441b",
+      "opendesign.yaml": "3a2be5119a8b54b22b9a62e1b9190f6d7644555fb800fa3646924f7dd62b0d8d",
+      "openkodo.yaml": "aa5774956ba10ada418933f0ad87d824b9e3bf955da588eeaf869dec33ecfea9",
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "2491f65db7c998b4d11482ff25bd6042aaf20b3e97c5fc71e3b5217a8a91c6b4"
     },
-    "manifests_sha256": "e2b70aa71a1b3359f81eac89891719afcc8eb3de441cd53035453429aca3289a"
+    "manifests_sha256": "e380af9be771b50ced72983a7338a76f21e231aa2af00a819ef34953c5eb7b8f"
   },
   "models": {
     "beam-free": {

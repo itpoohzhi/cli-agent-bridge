@@ -46,8 +46,12 @@ models_overrides:
     default_effort: low
     context_window: 1048000
     max_tokens: 32000
-    input: [text]
-    images: {status: unverified}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof: {method: passthrough-image-url, impl_version: 1, model_id: kimi-k3.2-flash, formats: [image/png, image/jpeg, image/gif, image/webp], efforts_proven: [low], verified_at: '2027-01-01', receipt_ref: 'kimi-k32-image-probe.json'}
 params:
   effort_field: reasoning_effort
   effort_map:

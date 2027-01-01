@@ -183,6 +183,8 @@ class FingerprintConfig:
     version: Optional[str] = None
     version_cmd: Optional[Tuple[str, ...]] = None
     http_version_path: Optional[str] = None
+    native_binary_path: Optional[str] = None
+    native_binary_sha256: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -894,13 +896,18 @@ def _parse_fingerprint(raw: Any, err: _Errors) -> FingerprintConfig:
     cmd = raw.get("version_cmd")
     parsed_cmd = _str_list(cmd) if cmd is not None else None
     sha = raw.get("binary_sha256")
+    native_sha = raw.get("native_binary_sha256")
+    if native_sha is not None and not (
+        isinstance(native_sha, str) and re.fullmatch(r"[0-9a-f]{64}", native_sha)
+    ):
+        err.add("provider_manifest_invalid")
     if cmd is not None and parsed_cmd is None:
         err.add("provider_manifest_invalid")
     if sha is not None and not (
         isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)
     ):
         err.add("provider_manifest_invalid")
-    for key in ("binary_path", "version", "http_version_path"):
+    for key in ("binary_path", "version", "http_version_path", "native_binary_path"):
         value = raw.get(key)
         if value is not None and not isinstance(value, str):
             err.add("provider_manifest_invalid")
@@ -910,6 +917,8 @@ def _parse_fingerprint(raw: Any, err: _Errors) -> FingerprintConfig:
         raw.get("version"),
         parsed_cmd,
         raw.get("http_version_path"),
+        raw.get("native_binary_path"),
+        native_sha,
     )
 
 

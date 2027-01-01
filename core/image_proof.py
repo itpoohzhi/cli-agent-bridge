@@ -12,6 +12,7 @@ from core.delivery_methods import (
     INLINE_IMAGE_METHODS as INLINE_IMAGE_METHODS,
     RESIDENT_INLINE_METHODS,
 )
+from core.image_proof_contract import is_format_explicitly_unsupported, proof_binding_reason
 
 _RESIDENT_INLINE_METHODS = RESIDENT_INLINE_METHODS
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
@@ -24,6 +25,10 @@ def _mapping(value: object) -> Mapping[str, object]:
 
 def _items(value: object) -> list[object]:
     return list(cast(list[object], value)) if isinstance(value, (list, tuple)) else []
+
+
+def _is_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX.fullmatch(value))
 
 
 def _impl_ok(proof: Mapping[str, object], method: str) -> bool:
@@ -51,19 +56,53 @@ def _passthrough_reason(proof: Mapping[str, object], effort: str) -> str:
     return "" if _effort_ok(proof, effort) else "effort"
 
 
+def _backend_of(
+    model: Mapping[str, object], fleet: Mapping[str, object]
+) -> Mapping[str, object]:
+    backends = _mapping(fleet.get("backends"))
+    return _mapping(backends.get(str(model.get("backend") or "")))
+
+
 def _binary_sha_ok(
     model: Mapping[str, object],
     proof: Mapping[str, object],
     fleet: Mapping[str, object],
     file_sha256: _Hasher,
 ) -> bool:
-    backends = _mapping(fleet.get("backends"))
-    backend = _mapping(backends.get(str(model.get("backend") or "")))
+    backend = _backend_of(model, fleet)
     ref = _mapping(backend.get("technical_ref")) or _mapping(backend.get("fingerprint"))
     raw_path = ref.get("binary_path")
     path = os.path.expanduser(str(raw_path or ""))
     digest = proof.get("binary_sha256")
-    if not path or not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
+    if not path or not _is_sha256_hex(digest):
+        return False
+    try:
+        return file_sha256(path) == digest
+    except OSError:
+        return False
+
+
+def _native_path(backend: Mapping[str, object]) -> str:
+    # Ключ ищется в обоих блоках: непустой technical_ref может не содержать native-пути.
+    for key in ("technical_ref", "fingerprint"):
+        raw = _mapping(backend.get(key)).get("native_binary_path")
+        if raw:
+            return os.path.expanduser(str(raw))
+    return ""
+
+
+def _native_sha_ok(
+    model: Mapping[str, object],
+    proof: Mapping[str, object],
+    fleet: Mapping[str, object],
+    file_sha256: _Hasher,
+) -> bool:
+    # Fail-closed: объявленный native_binary_sha256 требует и валидный hex, и native-путь у backend.
+    if "native_binary_sha256" not in proof:
+        return True
+    digest = proof["native_binary_sha256"]
+    path = _native_path(_backend_of(model, fleet))
+    if not path or not _is_sha256_hex(digest):
         return False
     try:
         return file_sha256(path) == digest
@@ -88,7 +127,9 @@ def _resident_inline_reason(
         return "formats"
     if not _effort_ok(proof, effort):
         return "effort"
-    return "" if _binary_sha_ok(model, proof, fleet, file_sha256) else "binary_sha"
+    if not _binary_sha_ok(model, proof, fleet, file_sha256):
+        return "binary_sha"
+    return "" if _native_sha_ok(model, proof, fleet, file_sha256) else "native_binary_sha"
 
 
 def _legacy_reason(
@@ -111,6 +152,16 @@ def _legacy_reason(
     return ""
 
 
+def image_format_reason(model: Mapping[str, object], mime: str) -> str:
+    """Возвращает ``format_unsupported`` для явно запрещённого MIME-типа, иначе пустую строку."""
+    images = _mapping(model.get("images"))
+    try:
+        unsupported = is_format_explicitly_unsupported(images, mime)
+    except ValueError:
+        return "unsupported_formats_malformed"
+    return "format_unsupported" if unsupported else ""
+
+
 def image_proof_reason(
     model: Mapping[str, object],
     effort: str = "",
@@ -121,7 +172,8 @@ def image_proof_reason(
 ) -> str:
     """Применимость proof (класс II) -> пустая строка (ок) или причина деградации.
 
-    Ветки: passthrough-image-url, резидентные inline-методы и прежняя (workspace-read и прочие).
+    Сначала проверяется привязка proof к модели, затем ветки: passthrough-image-url,
+    резидентные inline-методы и прежняя (workspace-read и прочие).
     Ошибка чтения бинаря — тоже несовпадение.
     """
     raw = _mapping(model.get("images")).get("proof")
@@ -130,6 +182,9 @@ def image_proof_reason(
     if not isinstance(raw, Mapping):
         return "proof"
     proof = cast(Mapping[str, object], raw)
+    binding = proof_binding_reason(str(model.get("id") or ""), proof)
+    if binding:
+        return binding
     method = proof.get("method")
     if method == "passthrough-image-url":
         return _passthrough_reason(proof, effort)
