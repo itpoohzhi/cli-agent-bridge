@@ -14,16 +14,18 @@ OPERATIONS_LEGACY_NAME_ENV = "BRIDGE_OPERATIONS_LEGACY_NAME_ENABLED"
 FLAT_LIFT_ENV = "BRIDGE_TOOL_FLAT_LIFT_ENABLED"
 OPERATIONS_MAX_BRANCHES_ENV = "BRIDGE_OPERATIONS_UNION_MAX_BRANCHES"
 
-_FALSY: frozenset[str] = frozenset({"0", "false", "no", "off"})
+_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_ALLOWED_ITEMS_META: frozenset[str] = frozenset({"description", "title", "$comment"})
 _DEFAULT_MAX_BRANCHES = 32
 _MAX_BRANCHES_LIMIT = 256
 _STRUCTURAL_TAGS: tuple[str, ...] = ("</tool>", "<tool_call>", "</tool_call>")
 
 
 def _flag_enabled(key: str, env: Mapping[str, str] | None) -> bool:
-    """Флаг включён по умолчанию; выключается только явным ложным значением."""
+    """Флаг включён по умолчанию; любое неизвестное непустое значение выключает его (fail-closed)."""
     source: Mapping[str, str] = os.environ if env is None else env
-    return source.get(key, "").strip().lower() not in _FALSY
+    raw = source.get(key, "").strip().lower()
+    return raw == "" or raw in _TRUTHY
 
 
 def is_operations_legacy_name_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -113,7 +115,7 @@ def allows_operations_nested_name(
     nested = arguments["name"]
     if not isinstance(nested, str) or not nested.strip():
         return False
-    if nested in schemas or _has_unsafe_name_chars(nested):
+    if nested in schemas or nested.strip() in schemas or _has_unsafe_name_chars(nested):
         return False
 
     props = _as_mapping(schemas[top_name].get("properties"))
@@ -128,33 +130,49 @@ def allows_operations_nested_name(
     union_keys = [key for key in ("anyOf", "oneOf") if key in items]
     if len(union_keys) != 1:
         return False
-    raw_branches = items[union_keys[0]]
+    union_key = union_keys[0]
+    if set(items) - {union_key, *_ALLOWED_ITEMS_META}:
+        return False
+    raw_branches = items[union_key]
     if not isinstance(raw_branches, list):
         return False
     branches = cast("list[object]", raw_branches)
     if not 1 <= len(branches) <= get_operations_union_max_branches(env):
         return False
 
+    is_one_of = union_key == "oneOf"
     matched = 0
     for raw_branch in branches:
         branch = _as_mapping(raw_branch)
         if branch is None or branch.get("type") != "object":
+            if is_one_of:
+                return False
             continue
         bprops = _as_mapping(branch.get("properties"))
         if bprops is None:
+            if is_one_of:
+                return False
             continue
         name_prop = _as_mapping(bprops.get("name"))
         if name_prop is None or name_prop.get("type") != "string":
-            continue
-        if not set(arguments) <= set(bprops):
+            if is_one_of:
+                return False
             continue
         check = validate_schema_subset(
             dict(arguments), cast("dict[str, object]", branch)
         )
-        # Неподдерживаемые ключевые слова не засчитываются (fail-closed).
-        if check.supported and check.valid:
+        # Для oneOf непроверенная ветка закрывает исключение (fail-closed).
+        if not check.supported:
+            if is_one_of:
+                return False
+            continue
+        if not set(arguments) <= set(bprops):
+            if is_one_of and branch.get("additionalProperties", True) is not False:
+                return False
+            continue
+        if check.valid:
             matched += 1
-    return matched >= 1 if union_keys[0] == "anyOf" else matched == 1
+    return matched >= 1 if not is_one_of else matched == 1
 
 
 def lift_flat_envelope(

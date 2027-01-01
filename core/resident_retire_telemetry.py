@@ -92,27 +92,64 @@ def normalize_retire_reason(raw: str) -> tuple[str, str | None]:
     return norm_base, norm_action
 
 
-def classify_execute_exception(exc: BaseException) -> RetireDiag:
-    """Классифицирует исключение execute, не читая его текст, аргументы и цепочку."""
-    raw_cls = type(exc).__name__
-    safe_cls = raw_cls.isascii() and raw_cls.isidentifier() and len(raw_cls) <= 64
-    exc_class = raw_cls if safe_cls else "UnknownError"
+ALLOWED_EXC_CLASSES: frozenset[str] = frozenset(
+    {
+        "TimeoutError",
+        "BrokenPipeError",
+        "OSError",
+        "ResidentStreamError",
+        "LiveParserError",
+        "RuntimeError",
+        "ValueError",
+        "TypeError",
+        "KeyError",
+        "AttributeError",
+        "ConnectionError",
+        "ConnectionResetError",
+        "EOFError",
+        "InterruptedError",
+        "PermissionError",
+        "FileNotFoundError",
+        "MemoryError",
+        "RecursionError",
+        "CancelledError",
+        "UnicodeDecodeError",
+        "JSONDecodeError",
+        "LookupError",
+        "IndexError",
+        "ArithmeticError",
+    }
+)
 
-    raw_errno: object = getattr(exc, "errno", None)
-    err_no = raw_errno if type(raw_errno) is int else None
-    raw_phase: object = getattr(exc, "timeout_phase", None)
+
+def _safe_attr(exc: BaseException, name: str) -> object:
+    """Безопасное чтение атрибута исключения без риска подменить исходный сбой."""
+    try:
+        return getattr(exc, name, None)
+    except Exception:
+        return None
+
+
+def classify_execute_exception(exc: BaseException) -> RetireDiag:
+    """Классифицирует исключение execute по закрытым allowlist без чтения текста."""
+    raw_cls = type(exc).__name__
+    exc_class = raw_cls if raw_cls in ALLOWED_EXC_CLASSES else "other"
+
+    raw_errno = _safe_attr(exc, "errno")
+    err_no = raw_errno if (type(raw_errno) is int and 0 < raw_errno < 200) else None
+    raw_phase = _safe_attr(exc, "timeout_phase")
     timeout_phase = (
         raw_phase
         if isinstance(raw_phase, str) and raw_phase in ALLOWED_TIMEOUT_PHASES
         else None
     )
-    raw_code: object = getattr(exc, "code", None)
+    raw_code = _safe_attr(exc, "code")
     stream_code = (
         raw_code
         if isinstance(raw_code, str) and raw_code in ALLOWED_STREAM_ERROR_CODES
         else None
     )
-    raw_kind: object = getattr(exc, "error_kind", None)
+    raw_kind = _safe_attr(exc, "error_kind")
     if (
         stream_code is None
         and isinstance(raw_kind, str)
@@ -141,7 +178,6 @@ def classify_execute_exception(exc: BaseException) -> RetireDiag:
         timeout_phase = timeout_phase or "unknown"
     elif isinstance(exc, BrokenPipeError):
         reason = "broken_pipe"
-        err_no = err_no if err_no is not None else 32
     elif isinstance(exc, OSError):
         reason = "os_error"
     else:

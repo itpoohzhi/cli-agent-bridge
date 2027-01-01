@@ -212,14 +212,18 @@ def log_pool_retire(
     safe_reason, safe_action = normalize_retire_reason(reason)
     safe_phase = _safe_retire_token(phase, _ALLOWED_RETIRE_PHASES)
     if exc is not None:
-        diag = classify_execute_exception(exc)
-        extra = diag.to_suffix()
+        try:
+            diag = classify_execute_exception(exc)
+            extra = diag.to_suffix()
+            code = diag.reason
+        except Exception:
+            code, extra = "telemetry_error", ""
         if extra:
             _LOG.info(
                 "agy_resident_pool_retire reason=%s phase=%s code=%s %s",
                 safe_reason,
                 safe_phase,
-                diag.reason,
+                code,
                 extra,
             )
         else:
@@ -227,7 +231,7 @@ def log_pool_retire(
                 "agy_resident_pool_retire reason=%s phase=%s code=%s",
                 safe_reason,
                 safe_phase,
-                diag.reason,
+                code,
             )
         return
     if safe_action is not None:
