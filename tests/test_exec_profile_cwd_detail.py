@@ -224,8 +224,9 @@ def test_policy_propagates_detail(valid: bool, detail: CwdReasonDetail | None) -
     assert not decision.allowed and decision.reject is not None
     assert decision.reject.http_status == 400
     assert decision.reject.code == decision.reject.reason == OUTSIDE
-    # Дефолт только для целого cwd вне корней; у невалидных фактов причина не подменяется.
-    assert decision.reject.detail == (detail or ("not_in_granted_roots" if valid else None))
+    # Отказ cwd_outside_roots всегда несёт закрытый токен, даже при detail=None.
+    expected: CwdReasonDetail = detail or ("not_in_granted_roots" if valid else "io_denied")
+    assert decision.reject.detail == expected
 
 
 @pytest.mark.parametrize("headers", [None, {"Retry-After": "1"}])

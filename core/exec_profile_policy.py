@@ -149,10 +149,11 @@ def _check_cwd(inp: ExecPolicyInput, effective: str) -> ExecDecision | None:
     if facts.is_sensitive:
         return _deny(ERR_SENSITIVE_CWD)
     if not facts.valid:
-        return _deny(
-            facts.error_code or ERR_INVALID_EXEC_CWD,
-            detail=facts.reason_detail,
+        code = facts.error_code or ERR_INVALID_EXEC_CWD
+        detail: CwdReasonDetail | None = (
+            (facts.reason_detail or "io_denied") if code == ERR_CWD_OUTSIDE_ROOTS else None
         )
+        return _deny(code, detail=detail)
     return _check_cwd_location(inp, effective)
 
 
