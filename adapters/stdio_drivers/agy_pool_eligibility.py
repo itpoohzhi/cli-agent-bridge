@@ -18,6 +18,11 @@ from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, extract_suba
 from core.backend_adapter import TurnContext
 from core.chat_key import SRC_HEADER_CHAT_ID, resolve_chat_key
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
+from core.resident_retire_telemetry import (
+    ALLOWED_RETIRE_REASONS,
+    classify_execute_exception,
+    normalize_retire_reason,
+)
 from core.resident_identity import ResidentIdentity, ResidentRequestError
 
 AffinitySource = Literal["subagent", "scoped", "chat_header", "none"]
@@ -188,11 +193,7 @@ def log_pool_decision(
     )
 
 
-_ALLOWED_RETIRE_REASONS = frozenset({
-    "unsafe_conv_dir", "warm_arm_failed", "cold_arm_failed", "cid_conflict",
-    "stale_generation_or_idx", "late_commit_guard", "postdrain_max_idx_failed",
-    "turn_not_clean", "exception", "release_retire",
-})
+_ALLOWED_RETIRE_REASONS = ALLOWED_RETIRE_REASONS
 _ALLOWED_RETIRE_PHASES = frozenset({"lane", "execute", "release"})
 
 
@@ -200,9 +201,45 @@ def _safe_retire_token(value: str, allowed: frozenset[str]) -> str:
     return value if value in allowed else "invalid"
 
 
-def log_pool_retire(reason: str, phase: str) -> None:
+def log_pool_retire(
+    reason: str,
+    phase: str,
+    *,
+    exc: BaseException | None = None,
+) -> None:
     if not _LOG.isEnabledFor(logging.INFO):
         return
-    safe_reason = _safe_retire_token(reason, _ALLOWED_RETIRE_REASONS)
+    safe_reason, safe_action = normalize_retire_reason(reason)
     safe_phase = _safe_retire_token(phase, _ALLOWED_RETIRE_PHASES)
-    _LOG.info("agy_resident_pool_retire reason=%s phase=%s", safe_reason, safe_phase)
+    if exc is not None:
+        try:
+            diag = classify_execute_exception(exc)
+            extra = diag.to_suffix()
+            code = diag.reason
+        except Exception:
+            code, extra = "telemetry_error", ""
+        if extra:
+            _LOG.info(
+                "agy_resident_pool_retire reason=%s phase=%s code=%s %s",
+                safe_reason,
+                safe_phase,
+                code,
+                extra,
+            )
+        else:
+            _LOG.info(
+                "agy_resident_pool_retire reason=%s phase=%s code=%s",
+                safe_reason,
+                safe_phase,
+                code,
+            )
+        return
+    if safe_action is not None:
+        _LOG.info(
+            "agy_resident_pool_retire reason=%s phase=%s action=%s",
+            safe_reason,
+            safe_phase,
+            safe_action,
+        )
+    else:
+        _LOG.info("agy_resident_pool_retire reason=%s phase=%s", safe_reason, safe_phase)

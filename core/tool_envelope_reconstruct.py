@@ -145,6 +145,11 @@ def reconstruct_tool_call(
     # Классификатор читает исходный блок с object_pairs_hook и parse_constant.
     # Для целого объекта решение о hoist остаётся у прежнего флага парсера.
     verdict = envelope.extract_tool_call_name_strict(raw, tool_schemas=schemas)
+    if (
+        verdict.kind is envelope.EnvelopeKind.STANDARD and verdict.reason == "flat_lift"
+        and verdict.name is not None and verdict.arguments is not None
+    ):
+        return ReconstructionResult("accept", {"name": verdict.name, "arguments": verdict.arguments}, "flat_lift")
     if verdict.reason in ("trailing_after_json", "other_syntax") and _has_structural_tag(raw):
         return ReconstructionResult("reject", reason="wrong_close_tag")
     if verdict.reason == "trailing_after_json":
