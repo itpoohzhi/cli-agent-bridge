@@ -14,6 +14,7 @@ from core.exec_profile_types import (
     ERR_INVALID_EXEC_CWD,
     ERR_INVALID_EXEC_PROFILE,
     ERR_SENSITIVE_CWD,
+    CwdReasonDetail,
     ExecDecision,
     ExecPlan,
     ExecPolicyInput,
@@ -26,8 +27,13 @@ from core.zc_tools_request_policy import (
 )
 
 
-def _deny(code: str, status: int = 400) -> ExecDecision:
-    return ExecDecision(None, ExecReject(status, code, code))
+def _deny(
+    code: str,
+    status: int = 400,
+    *,
+    detail: CwdReasonDetail | None = None,
+) -> ExecDecision:
+    return ExecDecision(None, ExecReject(status, code, code, detail=detail))
 
 
 def _zero_canon_facts(inp: ExecPolicyInput) -> ToolsFacts:
@@ -143,7 +149,11 @@ def _check_cwd(inp: ExecPolicyInput, effective: str) -> ExecDecision | None:
     if facts.is_sensitive:
         return _deny(ERR_SENSITIVE_CWD)
     if not facts.valid:
-        return _deny(facts.error_code or ERR_INVALID_EXEC_CWD)
+        code = facts.error_code or ERR_INVALID_EXEC_CWD
+        detail: CwdReasonDetail | None = (
+            (facts.reason_detail or "io_denied") if code == ERR_CWD_OUTSIDE_ROOTS else None
+        )
+        return _deny(code, detail=detail)
     return _check_cwd_location(inp, effective)
 
 
@@ -158,7 +168,7 @@ def _check_cwd_location(inp: ExecPolicyInput, effective: str) -> ExecDecision | 
         and facts.provided
         and not facts.inside_allowed_roots
     ):
-        return _deny(ERR_CWD_OUTSIDE_ROOTS)
+        return _deny(ERR_CWD_OUTSIDE_ROOTS, detail=facts.reason_detail or "not_in_granted_roots")
     return None
 
 

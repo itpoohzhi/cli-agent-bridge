@@ -101,7 +101,10 @@ def authorize_route_execution(route: PostRoute, adapter: Any) -> tuple[ExecPlan 
     ))
     plan, rejection = decision.plan, decision.reject
     if rejection is not None:
-        reject_exec_error(route.handler, rejection.http_status, rejection.code, rejection.reason)
+        reject_exec_error(
+            route.handler, rejection.http_status, rejection.code, rejection.reason,
+            reason_detail=rejection.detail,
+        )
         return None
     if plan is None:
         reject_exec_error(route.handler, 403, ERR_EXEC_PROFILE_FORBIDDEN, "execution plan is missing")

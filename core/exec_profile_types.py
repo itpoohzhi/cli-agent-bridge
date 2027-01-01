@@ -18,6 +18,17 @@ EXEC_MODES: Final[frozenset[ExecMode]] = frozenset(
 EXECUTION_OWNERS: Final[frozenset[ExecutionOwner]] = frozenset(
     {"SERVER_LOOP", "EXISTING_NATIVE", "LEGACY"}
 )
+# Закрытый перечень причин отказа: без путей, корней, inode и текстов исключений.
+type CwdReasonDetail = Literal[
+    "not_in_granted_roots",
+    "root_chain_unsafe",
+    "cwd_chain_unsafe",
+    "identity_changed",
+    "neutral_chain_unsafe",
+    "cwd_missing",
+    "not_a_directory_or_symlink",
+    "io_denied",
+]
 ERR_INVALID_EXEC_PROFILE: Final = "invalid_exec_profile"
 ERR_EXEC_PROFILE_FORBIDDEN: Final = "exec_profile_forbidden"
 ERR_EXEC_UNSUPPORTED: Final = "exec_profile_unsupported_by_backend"
@@ -86,6 +97,7 @@ class CwdFacts:
     error_code: str | None = None
     dev_ino: tuple[int, int] | None = None
     dir_fd: int | None = field(default=None, repr=False)
+    reason_detail: CwdReasonDetail | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +147,7 @@ class ExecReject:
     code: str
     reason: str
     headers: tuple[tuple[str, str], ...] = ()
+    detail: CwdReasonDetail | None = None
 
 
 @dataclass(frozen=True, slots=True)

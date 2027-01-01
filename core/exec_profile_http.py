@@ -12,6 +12,7 @@ from core.exec_profile_types import (
     ERR_EXEC_PROFILE_FORBIDDEN,
     ERR_EXEC_UNSUPPORTED,
     ERR_INVALID_EXEC_PROFILE,
+    CwdReasonDetail,
     ExecRequest,
     parse_exec_profile_header,
 )
@@ -76,9 +77,13 @@ def reject_exec_error(
     message: str,
     *,
     extra_headers: Mapping[str, str] | None = None,
+    reason_detail: CwdReasonDetail | None = None,
 ) -> None:
-    """Сохраняет строковый identifier в обоих полях ошибки execution."""
-    payload = {"error": {"message": message, "type": code, "code": code}}
+    """Сохраняет identifier в обоих полях; reason_detail — только из закрытого перечня."""
+    error: dict[str, str] = {"message": message, "type": code, "code": code}
+    if reason_detail is not None:
+        error["reason_detail"] = reason_detail
+    payload = {"error": error}
     if extra_headers is None:
         handler._send(status, payload)  # pyright: ignore[reportPrivateUsage]
     else:
