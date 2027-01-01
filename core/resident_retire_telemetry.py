@@ -31,6 +31,7 @@ ALLOWED_RETIRE_REASONS: frozenset[str] = frozenset(
         "resident_stream_error",
         "live_parser_error",
         "client_disconnected",
+        "telemetry_error",
     }
 )
 ALLOWED_RETIRE_ACTIONS: frozenset[str] = frozenset(
@@ -133,29 +134,29 @@ def _safe_attr(exc: BaseException, name: str) -> object:
 def classify_execute_exception(exc: BaseException) -> RetireDiag:
     """Классифицирует исключение execute по закрытым allowlist без чтения текста."""
     raw_cls = type(exc).__name__
-    exc_class = raw_cls if raw_cls in ALLOWED_EXC_CLASSES else "other"
+    exc_class = str(raw_cls) if type(raw_cls) is str and raw_cls in ALLOWED_EXC_CLASSES else "other"
 
     raw_errno = _safe_attr(exc, "errno")
     err_no = raw_errno if (type(raw_errno) is int and 0 < raw_errno < 200) else None
     raw_phase = _safe_attr(exc, "timeout_phase")
     timeout_phase = (
-        raw_phase
-        if isinstance(raw_phase, str) and raw_phase in ALLOWED_TIMEOUT_PHASES
+        str(raw_phase)
+        if type(raw_phase) is str and raw_phase in ALLOWED_TIMEOUT_PHASES
         else None
     )
     raw_code = _safe_attr(exc, "code")
     stream_code = (
-        raw_code
-        if isinstance(raw_code, str) and raw_code in ALLOWED_STREAM_ERROR_CODES
+        str(raw_code)
+        if type(raw_code) is str and raw_code in ALLOWED_STREAM_ERROR_CODES
         else None
     )
     raw_kind = _safe_attr(exc, "error_kind")
     if (
         stream_code is None
-        and isinstance(raw_kind, str)
+        and type(raw_kind) is str
         and raw_kind in ALLOWED_STREAM_ERROR_CODES
     ):
-        stream_code = raw_kind
+        stream_code = str(raw_kind)
 
     mro_names = {cls.__name__ for cls in type(exc).__mro__}
     if "ResidentStreamError" in mro_names:
