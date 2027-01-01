@@ -27,6 +27,10 @@ def _items(value: object) -> list[object]:
     return list(cast(list[object], value)) if isinstance(value, (list, tuple)) else []
 
 
+def _is_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX.fullmatch(value))
+
+
 def _impl_ok(proof: Mapping[str, object], method: str) -> bool:
     version = proof.get("impl_version")
     return type(version) is int and version == IMPLEMENTED_METHODS.get(method)
@@ -70,7 +74,7 @@ def _binary_sha_ok(
     raw_path = ref.get("binary_path")
     path = os.path.expanduser(str(raw_path or ""))
     digest = proof.get("binary_sha256")
-    if not path or not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
+    if not path or not _is_sha256_hex(digest):
         return False
     try:
         return file_sha256(path) == digest
@@ -93,14 +97,15 @@ def _native_sha_ok(
     fleet: Mapping[str, object],
     file_sha256: _Hasher,
 ) -> bool:
-    # Проверка выполняется, только когда есть и хэш в proof, и native-путь у backend.
+    # Fail-closed: объявленный native_binary_sha256 требует и валидный hex, и native-путь у backend.
     if "native_binary_sha256" not in proof:
         return True
+    digest = proof["native_binary_sha256"]
     path = _native_path(_backend_of(model, fleet))
-    if not path:
-        return True
+    if not path or not _is_sha256_hex(digest):
+        return False
     try:
-        return file_sha256(path) == proof["native_binary_sha256"]
+        return file_sha256(path) == digest
     except OSError:
         return False
 
@@ -150,7 +155,11 @@ def _legacy_reason(
 def image_format_reason(model: Mapping[str, object], mime: str) -> str:
     """Возвращает ``format_unsupported`` для явно запрещённого MIME-типа, иначе пустую строку."""
     images = _mapping(model.get("images"))
-    return "format_unsupported" if is_format_explicitly_unsupported(images, mime) else ""
+    try:
+        unsupported = is_format_explicitly_unsupported(images, mime)
+    except ValueError:
+        return "unsupported_formats_malformed"
+    return "format_unsupported" if unsupported else ""
 
 
 def image_proof_reason(

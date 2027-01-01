@@ -87,6 +87,21 @@ def test_unreadable_native_binary_is_rejected() -> None:
     assert _reason(proof, fleet) == "native_binary_sha"
 
 
+def test_missing_native_path_with_declared_sha_is_rejected() -> None:
+    proof = _proof(model_id="gpt-6.2-sol", native_binary_sha256=_NATIVE_SHA)
+    fleet: dict[str, object] = {
+        "backends": {"codex": {"technical_ref": {"binary_path": _WRAPPER}}},
+        "image_limits": {"types": ["image/png"]},
+    }
+    assert _reason(proof, fleet) == "native_binary_sha"
+
+
+@pytest.mark.parametrize("bad_sha", ["", "not-hex", "B" * 64, 123, None])
+def test_invalid_native_sha_hex_is_rejected(bad_sha: object) -> None:
+    proof = _proof(model_id="gpt-6.2-sol", native_binary_sha256=bad_sha)
+    assert _reason(proof) == "native_binary_sha_invalid"
+
+
 @pytest.mark.parametrize(
     ("mime", "expected"),
     [("image/gif", "format_unsupported"), ("image/png", "")],
@@ -94,3 +109,12 @@ def test_unreadable_native_binary_is_rejected() -> None:
 def test_image_format_reason(mime: str, expected: str) -> None:
     model: dict[str, object] = {"images": {"unsupported_formats": ["image/gif"]}}
     assert image_format_reason(model, mime) == expected
+
+
+def test_malformed_unsupported_formats_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _raise(_images: Mapping[str, object], _mime: str) -> bool:
+        raise ValueError("unsupported_formats must be a list")
+
+    monkeypatch.setattr("core.image_proof.is_format_explicitly_unsupported", _raise)
+    model: dict[str, object] = {"images": {"unsupported_formats": "image/gif"}}
+    assert image_format_reason(model, "image/png") == "unsupported_formats_malformed"

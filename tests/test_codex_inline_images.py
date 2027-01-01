@@ -236,7 +236,15 @@ def compiled() -> tuple[Any, Any]:
 
 
 def _hasher(result: str) -> Callable[[str], str]:
-    return lambda path: result if str(path).endswith("/.local/bin/codex") else ""
+    def hash_path(path: str) -> str:
+        path_str = str(path)
+        if path_str.endswith("/.local/bin/codex"):
+            return result
+        if "codex-darwin-arm64" in path_str:
+            return "6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53"
+        return ""
+
+    return hash_path
 
 
 def _reason(

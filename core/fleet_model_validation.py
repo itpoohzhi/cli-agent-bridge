@@ -31,7 +31,7 @@ _PASSTHROUGH_PROOF_KEYS = frozenset({
     "method", "impl_version", "formats", "efforts_proven", "verified_at",
 })
 _OPTIONAL_PROOF_STRINGS = frozenset({
-    "model_id", "native_binary_sha256", "receipt_ref", "proof_binding_digest",
+    "model_id", "native_binary_sha256", "composite_sha256", "receipt_ref", "proof_binding_digest",
 })
 _FLAT_KNOWN_KEYS = _PASSTHROUGH_PROOF_KEYS | _OPTIONAL_PROOF_STRINGS | {"unsupported_formats"}
 
@@ -159,7 +159,7 @@ def _proof_header(raw: object, mid: str, method: object) -> Mapping[str, object]
 def validate_proof(
     model_id: str, images: Mapping[str, object], method: object, efforts: Sequence[str]
 ) -> None:
-    """Проверяет proof и его привязку, принимая legacy proof без model_id."""
+    """Проверяет proof и его привязку; без model_id принимается только чистый legacy v1."""
     raw = images.get("proof")
     if raw is None:
         raise FleetViolation("confirmed_proof_missing", model_id)
@@ -174,8 +174,9 @@ def validate_proof(
         raise FleetViolation(reason, model_id)
     if any(key in proof and not isinstance(proof[key], str) for key in _OPTIONAL_PROOF_STRINGS):
         raise FleetViolation("confirmed_proof_malformed", model_id)
-    _ = _unsupported_formats(proof, model_id, formats)
-    _ = _unsupported_formats(images, model_id, formats)
+    declared = [_unsupported_formats(source, model_id, formats) for source in (proof, images)]
+    if len({frozenset(m.strip().lower() for m in v) for v in declared if v is not None}) > 1:
+        raise FleetViolation("confirmed_proof_malformed", model_id)
 
 
 def _image_capabilities(
@@ -216,9 +217,7 @@ def _model_images(
         raise FleetViolation("status_inconsistent", mid)
     _image_capabilities(mid, images, inputs, efforts, image_probe)
     method = images.get("method")
-    if method is not None and (
-        not isinstance(method, str) or method not in IMPLEMENTED_METHODS
-    ):
+    if method is not None and (not isinstance(method, str) or method not in IMPLEMENTED_METHODS):
         raise FleetViolation("method_not_implemented", mid)
     default_registry = "implicit_supported" if images["status"] == "unverified" else ""
     result = NormalizedImages(

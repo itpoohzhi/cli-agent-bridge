@@ -227,7 +227,7 @@ def _backend_fingerprint(manifest: ManifestLike) -> dict[str, Any]:
         return {}
     ref = {
         key: getattr(fingerprint, key)
-        for key in ("version", "binary_sha256", "binary_path")
+        for key in ("version", "binary_sha256", "binary_path", "native_binary_path", "native_binary_sha256")
         if getattr(fingerprint, key) is not None
     }
     return {"technical_ref": ref}

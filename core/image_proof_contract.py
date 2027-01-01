@@ -14,6 +14,9 @@ from typing import cast
 PROOF_SCHEMA_V2 = 2
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_V2_BINDING_KEYS = (
+    "native_binary_sha256", "proof_binding_digest", "composite_sha256", "receipt_ref",
+)
 
 
 def is_sha256_hex(value: object) -> bool:
@@ -60,22 +63,41 @@ def compute_proof_binding_digest(
     return _sha256_text(json.dumps(payload, sort_keys=True, separators=(",", ":")))
 
 
+def _parse_unsupported(raw: object) -> frozenset[str]:
+    """Строго разбирает список MIME-типов ``image/*``.
+
+    Любое отклонение от формата приводит к ``ValueError``.
+    """
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("unsupported_formats_malformed")
+    names: set[str] = set()
+    for item in cast("Sequence[object]", raw):
+        name = item.strip().lower() if isinstance(item, str) else ""
+        if not name.startswith("image/"):
+            raise ValueError("unsupported_formats_malformed")
+        names.add(name)
+    return frozenset(names)
+
+
 def unsupported_formats_of(images_meta: Mapping[str, object]) -> frozenset[str]:
     """Читает декларативный список неподдерживаемых форматов.
 
-    Ключ ``unsupported_formats`` верхнего уровня имеет приоритет; если его нет,
-    используется ``proof.unsupported_formats``.
+    Список берётся из ``unsupported_formats`` верхнего уровня и/или из
+    ``proof.unsupported_formats``. Если заданы оба, они обязаны совпадать.
+    Некорректный список или расхождение приводят к ``ValueError``.
     """
-    raw = images_meta.get("unsupported_formats")
-    if "unsupported_formats" not in images_meta:
-        proof = images_meta.get("proof")
-        if isinstance(proof, Mapping):
-            raw = cast("Mapping[str, object]", proof).get("unsupported_formats")
-    if not isinstance(raw, (list, tuple)):
-        return frozenset()
-    items = cast("Sequence[object]", raw)
-    names = (item.strip().lower() for item in items if isinstance(item, str))
-    return frozenset(name for name in names if name)
+    sources: list[Mapping[str, object]] = [images_meta]
+    proof = images_meta.get("proof")
+    if isinstance(proof, Mapping):
+        sources.append(cast("Mapping[str, object]", proof))
+    declared = [
+        _parse_unsupported(source["unsupported_formats"])
+        for source in sources
+        if "unsupported_formats" in source
+    ]
+    if len(set(declared)) > 1:
+        raise ValueError("unsupported_formats_mismatch")
+    return declared[0] if declared else frozenset()
 
 
 def _str_items(value: object) -> tuple[str, ...] | None:
@@ -101,25 +123,46 @@ def _digest_matches(model_id: str, proof: Mapping[str, object]) -> bool:
     return proof.get("proof_binding_digest") == expected
 
 
+def _composite_matches(proof: Mapping[str, object]) -> bool:
+    """Проверяет формат composite и его соответствие хэшам бинарников.
+
+    Соответствие сверяется, только если оба хэша бинарников заданы и валидны.
+    """
+    composite = proof.get("composite_sha256")
+    if not is_sha256_hex(composite):
+        return False
+    wrapper = proof.get("binary_sha256")
+    native = proof.get("native_binary_sha256")
+    if not isinstance(wrapper, str) or not is_sha256_hex(wrapper):
+        return True
+    if not isinstance(native, str) or not is_sha256_hex(native):
+        return True
+    return composite == compute_composite_sha256(wrapper, native)
+
+
 def proof_binding_reason(model_id: str, proof: Mapping[str, object]) -> str:
     """Возвращает причину отказа в привязке proof или пустую строку.
 
-    Expand-фаза: proof без ``model_id`` (legacy v1) принимается без остальных
-    проверок. Поэтому удаление ``model_id`` обходит привязку; это нужно
-    закрыть на contract-фазе.
+    Чистый legacy v1 (без ``model_id`` и полей v2) принимается. Поле v2 без
+    ``model_id`` отклоняется: удаление ``model_id`` не превращает proof в legacy.
     """
     if "model_id" not in proof:
-        return ""
+        return "model_id_missing" if any(key in proof for key in _V2_BINDING_KEYS) else ""
     recorded = proof["model_id"]
     if not isinstance(recorded, str) or recorded != model_id:
         return "model_id_mismatch"
     if "native_binary_sha256" in proof and not is_sha256_hex(proof["native_binary_sha256"]):
         return "native_binary_sha_invalid"
+    if "composite_sha256" in proof and not _composite_matches(proof):
+        return "composite_sha_mismatch"
     if "proof_binding_digest" in proof and not _digest_matches(model_id, proof):
         return "proof_binding_mismatch"
     return ""
 
 
 def is_format_explicitly_unsupported(images_meta: Mapping[str, object], mime: str) -> bool:
-    """Проверяет, объявлен ли MIME-тип неподдерживаемым."""
+    """Проверяет, объявлен ли MIME-тип неподдерживаемым.
+
+    Пробрасывает ``ValueError`` из ``unsupported_formats_of``.
+    """
     return mime.strip().lower() in unsupported_formats_of(images_meta)

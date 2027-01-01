@@ -235,7 +235,7 @@ def test_compile_is_byte_deterministic() -> None:
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
     # Лимит учитывает поля image proof.
-    assert len(standard.splitlines()) <= 4091
+    assert len(standard.splitlines()) <= 4093
     assert len(render_fleet_json(first.sidecar).splitlines()) <= 1879  # После model-aware sizing fields.
 
 

@@ -792,7 +792,9 @@
       "technical_ref": {
         "version": "0.177.4",
         "binary_sha256": "c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2",
-        "binary_path": "~/.local/bin/codex"
+        "binary_path": "~/.local/bin/codex",
+        "native_binary_path": "/opt/homebrew/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
+        "native_binary_sha256": "6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53"
       },
       "quota_group": "openai-codex",
       "params": {
@@ -2512,7 +2514,7 @@
           "impl_version": 1,
           "model_id": "gpt-6.2-sol",
           "binary_sha256": "c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2",
-          "native_binary_sha256": "6d04966587a2a8e4673cb93d1e2ea42c750b2f47e2f81ee2df87b02329de57f2",
+          "native_binary_sha256": "6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53",
           "formats": [
             "image/png",
             "image/jpeg",
@@ -2560,7 +2562,7 @@
           "impl_version": 1,
           "model_id": "gpt-6.3-astra",
           "binary_sha256": "c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2",
-          "native_binary_sha256": "6d04966587a2a8e4673cb93d1e2ea42c750b2f47e2f81ee2df87b02329de57f2",
+          "native_binary_sha256": "6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53",
           "formats": [
             "image/png",
             "image/jpeg",

@@ -269,7 +269,7 @@ UPSTREAM_PARAM_KEYS = frozenset({
         "failover_statuses", "failover_error_types", "failover_message_markers",
         "failover_pool", "failover_pool_label", "quota_failover_opt_in",
 })
-TECHNICAL_REF_KEYS = frozenset({"version", "binary_path", "binary_sha256"})
+TECHNICAL_REF_KEYS = frozenset({"version", "binary_path", "binary_sha256", "native_binary_path", "native_binary_sha256"})
 PROXY_PORT_MIN = 1
 PROXY_PORT_MAX = 65535
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")

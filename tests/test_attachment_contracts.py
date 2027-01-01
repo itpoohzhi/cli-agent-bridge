@@ -276,6 +276,13 @@ def test_fleet_proofs_and_png_only_collectors(monkeypatch: pytest.MonkeyPatch) -
     expected = {"codex": 4, "muse": 5, "claude-p": 4}
     refs = [fleet["backends"][name]["technical_ref"] for name in expected]
     pins = {str(Path(ref["binary_path"]).expanduser()): str(ref["binary_sha256"]) for ref in refs}
+    pins.update(
+        {
+            str(Path(ref["native_binary_path"]).expanduser()): str(ref["native_binary_sha256"])
+            for ref in refs
+            if "native_binary_path" in ref and "native_binary_sha256" in ref
+        }
+    )
     monkeypatch.setattr(server, "FLEET", fleet)
     monkeypatch.setattr(server, "_file_sha256", pins.__getitem__)
     routes = [m for m in confirmed if m["backend"] in expected]

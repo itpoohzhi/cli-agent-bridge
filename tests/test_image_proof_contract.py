@@ -23,6 +23,9 @@ OLD = "gpt-6.1-sol"
 NEW = "gpt-6.2-sol"
 FORMATS = ("image/png", "image/jpeg")
 EFFORTS = ("low", "high")
+V2_KEYS = (
+    "native_binary_sha256", "proof_binding_digest", "composite_sha256", "receipt_ref",
+)
 
 
 def _v2_proof(model_id: str) -> dict[str, object]:
@@ -97,15 +100,46 @@ def test_digest_ignores_forward_or_reverse_order() -> None:
     assert forward == reverse
 
 
-def test_legacy_v1_proof_is_accepted() -> None:
+def test_pure_legacy_v1_proof_is_accepted() -> None:
     assert proof_binding_reason(NEW, {"method": "canary"}) == ""
-    legacy: dict[str, object] = {"native_binary_sha256": "bad", "proof_binding_digest": "bad"}
-    assert proof_binding_reason(NEW, legacy) == ""
+    assert proof_binding_reason(NEW, {"method": "canary", "binary_sha256": WRAPPER}) == ""
+
+
+@pytest.mark.parametrize("key", V2_KEYS)
+def test_any_v2_key_without_model_id_is_rejected(key: str) -> None:
+    proof: dict[str, object] = {"method": "canary", key: "bad"}
+    assert proof_binding_reason(NEW, proof) == "model_id_missing"
+
+
+def test_deleting_model_id_does_not_downgrade_to_legacy() -> None:
+    proof = _v2_proof(OLD)
+    del proof["model_id"]
+    assert proof_binding_reason(OLD, proof) == "model_id_missing"
+    assert proof_binding_reason(NEW, proof) == "model_id_missing"
 
 
 def test_matching_v2_proof_is_accepted() -> None:
     assert proof_binding_reason(OLD, {"model_id": OLD}) == ""
     assert proof_binding_reason(OLD, _v2_proof(OLD)) == ""
+    assert proof_binding_reason(OLD, {**_v2_proof(OLD), "binary_sha256": WRAPPER}) == ""
+
+
+def test_substituted_composite_is_rejected_even_with_fresh_digest() -> None:
+    forged = "c" * 64
+    proof = _v2_proof(OLD)
+    proof["binary_sha256"] = WRAPPER
+    proof["composite_sha256"] = forged
+    proof["proof_binding_digest"] = compute_proof_binding_digest(
+        OLD, "canary", FORMATS, EFFORTS, forged,
+    )
+    assert proof_binding_reason(OLD, proof) == "composite_sha_mismatch"
+
+
+@pytest.mark.parametrize("composite", ["", "C" * 64, "abc", None])
+def test_invalid_composite_is_rejected(composite: object) -> None:
+    proof = _v2_proof(OLD)
+    proof["composite_sha256"] = composite
+    assert proof_binding_reason(OLD, proof) == "composite_sha_mismatch"
 
 
 @pytest.mark.parametrize(("source", "target"), [(OLD, NEW), (NEW, OLD)])
@@ -143,7 +177,6 @@ def test_invalid_native_sha_is_rejected(native: object) -> None:
         ("efforts_proven", ["low"]),
         ("efforts_proven", ["low", 1]),
         ("composite_sha256", "c" * 64),
-        ("composite_sha256", None),
         ("proof_binding_digest", "0" * 64),
         ("proof_binding_digest", None),
     ],
@@ -159,6 +192,10 @@ def test_tampered_proof_field_is_rejected(field: str, value: object) -> None:
     [
         {"unsupported_formats": [" IMAGE/GIF "]},
         {"proof": {"unsupported_formats": ["image/gif"]}},
+        {
+            "unsupported_formats": ["image/GIF"],
+            "proof": {"unsupported_formats": ("image/gif",)},
+        },
     ],
 )
 def test_declared_unsupported_format(meta: dict[str, object]) -> None:
@@ -167,24 +204,39 @@ def test_declared_unsupported_format(meta: dict[str, object]) -> None:
     assert not is_format_explicitly_unsupported(meta, "image/png")
 
 
-def test_top_level_list_takes_precedence() -> None:
+@pytest.mark.parametrize(
+    ("top", "nested"),
+    [([], ["image/gif"]), (["image/gif"], []), (["image/gif"], ["image/webp"])],
+)
+def test_diverging_lists_are_rejected(top: list[str], nested: list[str]) -> None:
     meta: dict[str, object] = {
-        "unsupported_formats": [],
-        "proof": {"unsupported_formats": ["image/gif"]},
+        "unsupported_formats": top,
+        "proof": {"unsupported_formats": nested},
     }
-    assert unsupported_formats_of(meta) == frozenset()
+    with pytest.raises(ValueError, match="unsupported_formats_mismatch"):
+        _ = unsupported_formats_of(meta)
+    with pytest.raises(ValueError, match="unsupported_formats_mismatch"):
+        _ = is_format_explicitly_unsupported(meta, "image/gif")
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "value",
+    ["image/gif", None, {"image/gif": 1}, [1], ["  "], ["application/pdf"], ["image/gif", None]],
+)
+def test_malformed_list_is_rejected(value: object, nested: bool) -> None:
+    declared: dict[str, object] = {"unsupported_formats": value}
+    meta: dict[str, object] = {"proof": declared} if nested else declared
+    with pytest.raises(ValueError, match="unsupported_formats_malformed"):
+        _ = unsupported_formats_of(meta)
+    with pytest.raises(ValueError, match="unsupported_formats_malformed"):
+        _ = is_format_explicitly_unsupported(meta, "image/gif")
 
 
 @pytest.mark.parametrize(
     "meta",
-    [
-        {},
-        {"model_id": OLD},
-        {"proof": None},
-        {"unsupported_formats": "image/gif"},
-        {"unsupported_formats": [1, None, "  "]},
-    ],
+    [{}, {"model_id": OLD}, {"proof": None}, {"proof": {}}, {"unsupported_formats": []}],
 )
-def test_missing_or_malformed_list_declares_nothing(meta: dict[str, object]) -> None:
+def test_missing_or_empty_list_declares_nothing(meta: dict[str, object]) -> None:
     assert unsupported_formats_of(meta) == frozenset()
     assert not is_format_explicitly_unsupported(meta, "image/gif")

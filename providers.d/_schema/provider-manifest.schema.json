@@ -127,6 +127,8 @@
       "properties": {
         "binary_path": {"type": ["string", "null"]},
         "binary_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "native_binary_path": {"type": ["string", "null"]},
+        "native_binary_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
         "version": {"type": ["string", "null"]},
         "version_cmd": {"type": ["array", "null"], "items": {"type": "string"}},
         "http_version_path": {"type": ["string", "null"]}
