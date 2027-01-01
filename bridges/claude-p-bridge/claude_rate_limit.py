@@ -21,12 +21,16 @@ except ModuleNotFoundError as exc:
     from core.sq_policy import DEFAULT_QUOTA_CEILING_MAX_S
 
 
+RESETS_AT_SKEW_S = 5
+
+
 @dataclass(frozen=True, slots=True)
 class RateLimitInfo:
     code: str
     retry_after_s: int
     resets_at_epoch: float | None
     message: str
+    rate_limit_type: str = ""
 
 
 def _reset_epoch(raw: object) -> float | None:
@@ -67,15 +71,23 @@ def parse_claude_rate_limit(out: Mapping[str, Any], *, now_epoch: float | None =
             delta = min(DEFAULT_QUOTA_CEILING_MAX_S, longest)
             reset = now + delta
             retry = math.ceil(delta)
-    return RateLimitInfo(code, retry, reset, message)
+    return RateLimitInfo(code, retry, reset, message, str(info.get("rateLimitType") or ""))
 
 
 def rate_limit_error_body(out: Mapping[str, Any]) -> dict[str, Any] | None:
     info = parse_claude_rate_limit(out)
     if info is None:
         return None
-    return {"message": info.message[:500], "type": "rate_limit_error", "code": 429,
-            "upstream_code": info.code, "retry_after_s": info.retry_after_s or 1}
+    body: dict[str, Any] = {
+        "message": info.message[:500], "type": "rate_limit_error", "code": 429,
+        "upstream_code": info.code, "retry_after_s": info.retry_after_s or 1,
+    }
+    if info.resets_at_epoch is not None:
+        epoch = int(info.resets_at_epoch)
+        body.update(resets_at_epoch=epoch, expires_at=epoch + RESETS_AT_SKEW_S, source="provider_resets_at")
+    if info.rate_limit_type:
+        body["rate_limit_type"] = info.rate_limit_type
+    return body
 
 
 def error_headers(error: Mapping[str, Any]) -> dict[str, str] | None:
