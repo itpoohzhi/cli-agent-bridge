@@ -113,13 +113,43 @@ def _pair_side(profile: ServiceProfile, item: Generation) -> GenerationPairSide:
     )
 
 
+def _check_single_working_dir(item: Generation, *, is_candidate: bool) -> None:
+    working_dir = item.writes[2] if len(item.writes) >= 3 else None
+    if working_dir is None:
+        return
+    working_res = working_dir.resolve()
+    release_res = item.release.resolve()
+    releases_dir = release_res.parent
+    if releases_dir.name != "releases" or working_res == releases_dir:
+        return
+    # Ловим любой прямой или вложенный путь внутри чужого релиза в releases/ (включая poisoned entrypoint)
+    if working_res.is_relative_to(release_res) or not working_res.is_relative_to(releases_dir):
+        return
+    if is_candidate:
+        raise RolloutError(f"STOP: candidate {item.label} WorkingDirectory ({working_dir}) points to stale sibling release (expected {item.release})")
+    # Уход с дрейфующего активного поколения блокировать нельзя
+    _ = sys.stderr.write(f"WARNING: active {item.label} WorkingDirectory ({working_dir}) points to stale sibling release (expected {item.release})\n")
+
+
+def check_working_dir_parity(active: Generation, candidate: Generation) -> None:
+    """Предупредить о старом релизе в WorkingDirectory у активного поколения и остановить кандидата."""
+    _check_single_working_dir(active, is_candidate=False)
+    _check_single_working_dir(candidate, is_candidate=True)
+
+
 def preflight(profile: ServiceProfile, blue: Generation, green: Generation, runner: Runner, timeout: float,
-              min_free_mb: float | None, *, dotenv_path: Path | None = None) -> None:
+              min_free_mb: float | None, *, dotenv_path: Path | None = None, candidate: Generation | None = None) -> None:
     """Остановить rollout до любых мутаций, если кандидат небезопасен для строгого или управляемого профиля."""
     _ = validate_finite_float(timeout, "preflight timeout", allow_zero=False)
     managed = _is_managed(blue) or _is_managed(green)
     if not profile.strict and not managed:
         return
+    if candidate is None:
+        _check_single_working_dir(blue, is_candidate=False)
+        _check_single_working_dir(green, is_candidate=False)
+    else:
+        for item in (blue, green):
+            _check_single_working_dir(item, is_candidate=(item is candidate))
     if managed:
         blue_side = _pair_side(profile, blue)
         green_side = _pair_side(profile, green)

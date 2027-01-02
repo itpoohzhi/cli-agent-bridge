@@ -41,7 +41,12 @@ DEFAULT_CATALOGUE = ROOT / "fleet.json"
 DEFAULT_DESKTOP = HOME / ".dsh/profiles/desktop/cordis.patch.yml"
 DEFAULT_WEB = HOME / ".dsh/profiles/web/cordis.patch.yml"
 DEFAULT_EFFORTS = HOME / ".hermes/droid-cli-proxy/model-efforts.json"
-DEFAULT_POLICY = HOME / "Мой диск/Context/models.md"
+_POLICY_OVERRIDE = os.environ.get("BRIDGE_MODELS_POLICY_PATH", "").strip()
+DEFAULT_POLICY = (
+    Path(_POLICY_OVERRIDE).expanduser()
+    if _POLICY_OVERRIDE
+    else HOME / "work/ai_harness/agent-canon/models.md"
+)
 DEFAULT_LAUNCHER = HOME / ".config/factory-launch/droid-cli.sh"
 
 CONTROL_MODEL = "zzz-no-such-model-000"
