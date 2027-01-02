@@ -200,7 +200,9 @@ class SubprocessWorkerTransport:
                 yield self._prefetched_chunks.pop(0)
                 continue
             if (rem := deadline - time.monotonic()) <= 0.0:
-                raise TimeoutError(f"worker idle timeout ({window}s)")
+                err = TimeoutError(f"worker idle timeout ({window}s)")
+                setattr(err, "timeout_phase", "idle")
+                raise err
             data = self._read_step(min(_POLL_TICK_S, rem))
             if data is None:
                 continue
