@@ -8,33 +8,43 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, cast
 
+from core.routing_backup_order import (
+    BACKUP_ORDER_SCHEMA_VERSION as BACKUP_ORDER_SCHEMA_VERSION,
+    SUPPORTED_SCHEMA_VERSIONS as SUPPORTED_SCHEMA_VERSIONS,
+    validate_backup_order,
+)
 from core.routing_contract import routes_catalog_hash, validate_weight
 
 SCHEMA_VERSION: int = 1
 _MAX_META_LEN: int = 128
 _ID_RE: re.Pattern[str] = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _ROOT_KEYS: frozenset[str] = frozenset({"schema_version", "updated_at", "updated_by", "providers", "models"})
+_ROOT_KEYS_V1: frozenset[str] = _ROOT_KEYS
+_ROOT_KEYS_V2: frozenset[str] = _ROOT_KEYS | {"backup_order"}
 _CATEGORY_ORDER: tuple[str, ...] = ("multi_active", "single_with_disabled", "single_only", "disabled_only")
 
 
 class WeightsValidationError(ValueError):
-    """Ошибка строгой валидации документа оперативных весов v1."""
+    """Ошибка строгой валидации документа оперативных весов v1/v2."""
 
 
 @dataclass(frozen=True, slots=True)
 class WeightsOverrideDoc:
-    """Неизменяемый снимок документа оперативных весов маршрутизации v1."""
+    """Неизменяемый снимок документа оперативных весов маршрутизации v1/v2."""
 
     schema_version: int = SCHEMA_VERSION
     providers: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
     models: Mapping[str, Mapping[str, int]] = field(default_factory=lambda: MappingProxyType({}))
     updated_at: str | None = None
     updated_by: str | None = None
+    backup_order: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         frozen_models = {m: MappingProxyType(dict(b)) for m, b in self.models.items()}
         object.__setattr__(self, "providers", MappingProxyType(dict(self.providers)))
         object.__setattr__(self, "models", MappingProxyType(frozen_models))
+        frozen_order = {m: tuple(o) for m, o in self.backup_order.items()}
+        object.__setattr__(self, "backup_order", MappingProxyType(frozen_order))
 
     @classmethod
     def empty(cls) -> WeightsOverrideDoc:
@@ -42,11 +52,15 @@ class WeightsOverrideDoc:
         return cls()
 
     def to_dict(self) -> dict[str, Any]:
-        """Сериализует документ в чистый JSON-совместимый dict схемы v1."""
-        return {
+        """Сериализует документ в чистый JSON-совместимый dict своей схемы."""
+        result: dict[str, Any] = {
             "schema_version": self.schema_version, "updated_at": self.updated_at, "updated_by": self.updated_by,
             "providers": dict(self.providers), "models": {m: dict(b) for m, b in self.models.items()},
         }
+        # Непустой backup_order в v1 не теряется молча: валидатор v1 отвергнет такой документ.
+        if self.schema_version == BACKUP_ORDER_SCHEMA_VERSION or self.backup_order:
+            result["backup_order"] = {m: list(o) for m, o in self.backup_order.items()}
+        return result
 
 
 def _validate_identifier(value: object, kind: str) -> str:
@@ -79,14 +93,16 @@ def _validate_weight_map(raw_map: object, kind: str) -> dict[str, int]:
 
 
 def validate_weights_document(raw: object) -> WeightsOverrideDoc:
-    """Строго валидирует JSON-документ весов по контракту CD-001 (v1)."""
+    """Строго валидирует JSON-документ весов по контракту CD-001 (v1) и AD-009 (v2)."""
     if not isinstance(raw, Mapping):
         raise WeightsValidationError("root_must_be_mapping")
     keys = set(raw.keys())
-    if keys - _ROOT_KEYS or not {"schema_version", "providers", "models"}.issubset(keys):
+    version = raw.get("schema_version")
+    is_v2 = type(version) is int and version == BACKUP_ORDER_SCHEMA_VERSION
+    allowed = _ROOT_KEYS_V2 if is_v2 else _ROOT_KEYS_V1
+    if keys - allowed or not {"schema_version", "providers", "models"}.issubset(keys):
         raise WeightsValidationError("invalid_root_keys")
-    version = raw["schema_version"]
-    if type(version) is not int or version != SCHEMA_VERSION:
+    if type(version) is not int or version not in SUPPORTED_SCHEMA_VERSIONS:
         raise WeightsValidationError("invalid_schema_version")
     updated_at = _validate_meta_text(raw.get("updated_at"), "updated_at")
     updated_by = _validate_meta_text(raw.get("updated_by"), "updated_by")
@@ -95,7 +111,11 @@ def validate_weights_document(raw: object) -> WeightsOverrideDoc:
     if not isinstance(raw_models, Mapping):
         raise WeightsValidationError("invalid_models_mapping")
     models = {_validate_identifier(m, "model"): _validate_weight_map(b, "backend") for m, b in raw_models.items()}
-    return WeightsOverrideDoc(version, providers, models, updated_at, updated_by)
+    backup_order = (
+        validate_backup_order(raw["backup_order"], _validate_identifier, WeightsValidationError)
+        if "backup_order" in raw else {}
+    )
+    return WeightsOverrideDoc(version, providers, models, updated_at, updated_by, backup_order)
 
 
 def resolve_route_weight(model_id: str, backend: str, fleet_weight: int, doc: WeightsOverrideDoc | None) -> tuple[int, str]:
@@ -133,6 +153,8 @@ def apply_weight_overrides(model_id: str, routing: Mapping[str, object], doc: We
         candidates = enabled_routes or new_routes
         owner = min(candidates, key=lambda r: (-int(r["weight"]), int(r["priority"]), str(r["backend"])))
         result["legacy_backend"] = owner["backend"]
+    if doc is not None and model_id in doc.backup_order:
+        result["backup_order"] = list(doc.backup_order[model_id])
     return result
 
 
