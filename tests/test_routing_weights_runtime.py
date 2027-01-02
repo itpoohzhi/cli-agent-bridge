@@ -106,7 +106,7 @@ def test_cache_fail_closed_and_rate_limited_stderr(
     if case == "corrupt_json":
         _ = weights.write_text("{broken", encoding="utf-8")
     elif case == "invalid_schema":
-        _ = weights.write_text(json.dumps({"schema_version": 2, "providers": {}, "models": {}}), encoding="utf-8")
+        _ = weights.write_text(json.dumps({"schema_version": 3, "providers": {}, "models": {}}), encoding="utf-8")
     elif case == "exceeds_max_bytes":
         monkeypatch.setenv("BRIDGE_ROUTING_WEIGHTS_MAX_BYTES", "1024")
         _write_v1(weights, providers={"codex": 50}, models={"m": {f"b{i}": 10 for i in range(120)}})

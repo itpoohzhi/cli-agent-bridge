@@ -131,9 +131,9 @@ def test_validate_rejects_non_dict_and_extra_keys(raw: object) -> None:
         validate_weights_document(raw)
 
 
-@pytest.mark.parametrize("version", [0, 2, "1", None, True, False])
+@pytest.mark.parametrize("version", [0, 3, "1", None, True, False])
 def test_validate_rejects_invalid_schema_version(version: object) -> None:
-    """Отвергает любую версию схемы кроме строгого int == 1 (включая bool)."""
+    """Отвергает версии схемы вне строгих int 1 и 2 (включая bool)."""
     with pytest.raises(WeightsValidationError):
         validate_weights_document({"schema_version": version, "providers": {}, "models": {}})
 

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.quota_fallback_dispatch import CandidateSkippedError, Payload
+from core.routing_backup_order import build_backup_rank
 from core.routing_weights_runtime import effective_model_routing
 
 
@@ -54,12 +55,19 @@ def _model_entry(host: Any, model: str) -> dict[str, Any]:
     return dict(entry) if isinstance(entry, Mapping) else {}
 
 
-def _route_sort_key(item: tuple[int, Mapping[str, Any]]) -> tuple[int, float, float, int]:
+def _route_sort_key(
+    item: tuple[int, Mapping[str, Any]], backup_rank: Mapping[str, int] | None = None
+) -> tuple[int, float, float, int]:
     idx, route = item
     rw, rp = route.get("weight", 0), route.get("priority", 0)
     weight = float(rw) if isinstance(rw, (int, float)) and not isinstance(rw, bool) else 0.0
     prio = float(rp) if isinstance(rp, (int, float)) and not isinstance(rp, bool) else 0.0
-    return (0, -weight, prio, idx) if weight > 0 else (1, 0.0, prio, idx)
+    if weight > 0:
+        return (0, -weight, prio, idx)
+    if backup_rank:
+        rank = float(backup_rank.get(str(route.get("backend") or "").strip(), len(backup_rank)))
+        return (1, rank, prio, idx)
+    return (1, 0.0, prio, idx)
 
 
 def _resolve_routing(model: str, model_entry: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -78,8 +86,9 @@ def _sorted_routes(model: str, model_entry: Mapping[str, Any]) -> list[Mapping[s
     routes = routing.get("routes") if routing is not None else None
     if not isinstance(routes, list):
         return []
+    backup_rank = build_backup_rank(routing)
     valid = [(i, r) for i, r in enumerate(routes) if isinstance(r, Mapping) and str(r.get("backend") or "").strip()]
-    return [route for _, route in sorted(valid, key=_route_sort_key)]
+    return [route for _, route in sorted(valid, key=lambda item: _route_sort_key(item, backup_rank))]
 
 
 def _append_route_adapters(
