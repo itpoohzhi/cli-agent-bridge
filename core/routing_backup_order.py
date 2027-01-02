@@ -32,7 +32,7 @@ def build_backup_rank(routing: Mapping[str, object] | None) -> dict[str, int]:
     if not isinstance(order, Sequence) or isinstance(order, (str, bytes, bytearray)):
         return {}
     rank: dict[str, int] = {}
-    for position, backend in enumerate(order):
+    for backend in order:
         if isinstance(backend, str) and backend:
-            rank.setdefault(backend, position)
+            rank.setdefault(backend, len(rank))
     return rank

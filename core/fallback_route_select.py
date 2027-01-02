@@ -65,7 +65,7 @@ def _route_sort_key(
     if weight > 0:
         return (0, -weight, prio, idx)
     if backup_rank:
-        rank = float(backup_rank.get(str(route.get("backend") or ""), len(backup_rank)))
+        rank = float(backup_rank.get(str(route.get("backend") or "").strip(), len(backup_rank)))
         return (1, rank, prio, idx)
     return (1, 0.0, prio, idx)
 

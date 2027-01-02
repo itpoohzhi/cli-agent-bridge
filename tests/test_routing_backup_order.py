@@ -193,3 +193,18 @@ def test_build_backup_rank_ignores_missing_or_non_sequence(routing: dict[str, ob
 def test_build_backup_rank_first_occurrence_wins() -> None:
     """Дубликаты и мусорные элементы не перезаписывают первую позицию."""
     assert build_backup_rank({"backup_order": ["a", "b", "a", "", 7]}) == {"a": 0, "b": 1}
+
+
+def test_build_backup_rank_is_dense() -> None:
+    """Пропущенные и повторные элементы не оставляют дыр в рангах."""
+    assert build_backup_rank({"backup_order": ["", "a", "a", "b"]}) == {"a": 0, "b": 1}
+
+
+def test_v1_document_with_backup_order_fails_closed() -> None:
+    """Документ схемы v1 с backup_order отклоняется валидатором."""
+    from importlib import import_module
+
+    weights = import_module(WeightsOverrideDoc.__module__)
+    payload = WeightsOverrideDoc(1, backup_order={_MODEL: ("codex",)}).to_dict()
+    with pytest.raises(weights.WeightsValidationError):
+        weights.validate_weights_document(payload)
