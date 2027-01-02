@@ -127,7 +127,7 @@ class Rollout:
         if len({path.resolve() for path in (*paths, active.plist_path, candidate.plist_path)}) != 6:
             raise RolloutError("STOP: overlapping rollout files")
         pair = sq_cutover.validation_pair(source, candidate) if isinstance(source, sq_cutover.LegacyDonor) else (active, candidate)
-        preflight(c.profile, *pair, self.runner, c.ready_timeout_s, c.min_free_memory_mb)
+        preflight(c.profile, *pair, self.runner, c.ready_timeout_s, c.min_free_memory_mb, candidate=candidate)
         self.last_env_snapshot = capture_effective_env_snapshot(active, candidate)
         self._snapshots = tuple(Snapshot.read(path) for path in paths)
         proxy = cast(dict[str, object], plistlib.loads(c.proxy_plist.read_bytes()))
