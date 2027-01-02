@@ -11,6 +11,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, cast
+from core.attachment_contract import AttachmentError
 from core.exec_profile_cwd import CwdCheckInput, inspect_exec_cwd
 from core.exec_profile_host import ExecProfileService
 from core.exec_profile_sessions import ExecTurnLease
@@ -225,7 +226,7 @@ class ResidentBridgeRuntime:
         except BaseException as exc:
             if isinstance(lease, ExecTurnLease) and lease.possible_effect_reached:
                 lease.mark_unknown()
-            if not isinstance(exc, Exception) or isinstance(exc, (ResidentCancelledError, ResourceLimitError, ResidentStreamError, PreDispatchResidentError)):
+            if not isinstance(exc, Exception) or isinstance(exc, (AttachmentError, ResidentCancelledError, ResourceLimitError, ResidentStreamError, PreDispatchResidentError)):
                 raise
             _fail_if(not state.dispatched and not (isinstance(lease, ExecTurnLease) and lease.possible_effect_reached), PreDispatchResidentError("resident_dispatch_failed"))
             raise
